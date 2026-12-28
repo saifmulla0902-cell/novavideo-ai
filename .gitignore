@@ -1,0 +1,37 @@
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Environment files (never commit real secrets; keep .env.example)
+.env
+.env.*
+!.env.example
+
+# Python / Backend
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+node_modules/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+
+# Logs & temp media
+*.log
+temp/
+tmp/
+uploads/

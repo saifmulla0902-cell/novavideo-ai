@@ -1,0 +1,92 @@
+import json
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables or backend/.env."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    APP_NAME: str = "NovaVideo AI API"
+    APP_ENV: str = "development"
+    APP_VERSION: str = "0.1.0"
+    API_V1_PREFIX: str = "/api/v1"
+    FRONTEND_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    DATABASE_URL: str | None = None
+    SUPABASE_URL: str | None = None
+    SUPABASE_ANON_KEY: str | None = None
+    SUPABASE_SERVICE_ROLE_KEY: str | None = None
+    SUPABASE_JWT_SECRET: str | None = None
+    SUPABASE_STORAGE_BUCKET: str = "novavideo-private"
+
+    CLOUDFLARE_ACCOUNT_ID: str | None = None
+    CLOUDFLARE_API_TOKEN: str | None = None
+    CLOUDFLARE_IMAGE_MODEL: str = "@cf/black-forest-labs/flux-1-schnell"
+
+    HF_TOKEN: str | None = None
+    HF_VIDEO_SPACE: str | None = None
+
+    @property
+    def cors_origins(self) -> list[str]:
+        raw = self.FRONTEND_ORIGINS.strip()
+        if not raw:
+            return []
+        if raw.startswith("["):
+            parsed = json.loads(raw)
+            return [str(item).strip() for item in parsed if str(item).strip()]
+        return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+    @property
+    def effective_database_url(self) -> str | None:
+        if not self.DATABASE_URL:
+            return None
+        url = self.DATABASE_URL.strip()
+        if url.startswith("postgres://"):
+            return url.replace("postgres://", "postgresql+psycopg://", 1)
+        if url.startswith("postgresql://"):
+            return url.replace("postgresql://", "postgresql+psycopg://", 1)
+        return url
+
+    @property
+    def has_database(self) -> bool:
+        return bool(self.effective_database_url)
+
+    @property
+    def has_supabase_auth(self) -> bool:
+        return bool(
+            self.SUPABASE_URL
+            and self.SUPABASE_URL.strip()
+            and self.SUPABASE_ANON_KEY
+            and self.SUPABASE_ANON_KEY.strip()
+        )
+
+    @property
+    def has_image_provider(self) -> bool:
+        return bool(
+            self.CLOUDFLARE_ACCOUNT_ID
+            and self.CLOUDFLARE_ACCOUNT_ID.strip()
+            and self.CLOUDFLARE_API_TOKEN
+            and self.CLOUDFLARE_API_TOKEN.strip()
+        )
+
+    @property
+    def has_video_provider(self) -> bool:
+        return bool(
+            self.HF_TOKEN
+            and self.HF_TOKEN.strip()
+            and self.HF_VIDEO_SPACE
+            and self.HF_VIDEO_SPACE.strip()
+        )
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return cached application settings."""
+    return Settings()

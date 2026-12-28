@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Environment (keep .env.example)
+.env
+.env.*
+!.env.example
+
+# Temp / Logs
+*.log
+tmp/
+temp/
