@@ -21,6 +21,8 @@ class Settings(BaseSettings):
 
     DATABASE_URL: str | None = None
     SUPABASE_URL: str | None = None
+    SUPABASE_PUBLISHABLE_KEY: str | None = None
+    SUPABASE_SECRET_KEY: str | None = None
     SUPABASE_ANON_KEY: str | None = None
     SUPABASE_SERVICE_ROLE_KEY: str | None = None
     SUPABASE_JWT_SECRET: str | None = None
@@ -55,16 +57,35 @@ class Settings(BaseSettings):
         return url
 
     @property
+    def effective_supabase_url(self) -> str | None:
+        if not self.SUPABASE_URL:
+            return None
+        cleaned = self.SUPABASE_URL.strip().rstrip("/")
+        return cleaned or None
+
+    @property
+    def effective_supabase_publishable_key(self) -> str | None:
+        for val in (self.SUPABASE_PUBLISHABLE_KEY, self.SUPABASE_ANON_KEY):
+            if val and val.strip():
+                return val.strip()
+        return None
+
+    @property
+    def effective_supabase_secret_key(self) -> str | None:
+        for val in (self.SUPABASE_SECRET_KEY, self.SUPABASE_SERVICE_ROLE_KEY):
+            if val and val.strip():
+                return val.strip()
+        return None
+
+    @property
     def has_database(self) -> bool:
         return bool(self.effective_database_url)
 
     @property
     def has_supabase_auth(self) -> bool:
         return bool(
-            self.SUPABASE_URL
-            and self.SUPABASE_URL.strip()
-            and self.SUPABASE_ANON_KEY
-            and self.SUPABASE_ANON_KEY.strip()
+            self.effective_supabase_url
+            and (self.effective_supabase_publishable_key or self.SUPABASE_JWT_SECRET)
         )
 
     @property

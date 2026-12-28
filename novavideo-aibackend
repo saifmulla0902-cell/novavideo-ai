@@ -1,0 +1,49 @@
+[33mcommit 259407b2a55566dbd5214ead4ac9de599b8a07ae[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m)[m
+Author: Saif <saifmulla0902@gmail.com>
+Date:   Mon Dec 28 18:53:03 2026 +0530
+
+    Phase 1: frontend and backend setup
+
+ .gitignore                        |   37 [32m+[m
+ README.md                         |   78 [32m++[m
+ backend/.env.example              |   22 [32m+[m
+ backend/.gitignore                |   25 [32m+[m
+ backend/README.md                 |   25 [32m+[m
+ backend/alembic.ini               |   38 [32m+[m
+ backend/alembic/env.py            |   60 [32m++[m
+ backend/alembic/script.py.mako    |   25 [32m+[m
+ backend/alembic/versions/.gitkeep |    1 [32m+[m
+ backend/app/__init__.py           |    1 [32m+[m
+ backend/app/api/__init__.py       |    1 [32m+[m
+ backend/app/api/v1/__init__.py    |    1 [32m+[m
+ backend/app/api/v1/health.py      |   50 [32m++[m
+ backend/app/api/v1/router.py      |    6 [32m+[m
+ backend/app/core/__init__.py      |    1 [32m+[m
+ backend/app/core/config.py        |   92 [32m+++[m
+ backend/app/db/__init__.py        |    1 [32m+[m
+ backend/app/db/base.py            |    5 [32m+[m
+ backend/app/main.py               |   40 [32m+[m
+ backend/pyproject.toml            |    9 [32m+[m
+ backend/requirements.txt          |   10 [32m+[m
+ backend/tests/__init__.py         |    1 [32m+[m
+ backend/tests/test_health.py      |   44 [32m++[m
+ database/.gitkeep                 |    1 [32m+[m
+ database/README.md                |    7 [32m+[m
+ docs/PHASE_CHECKLIST.md           |   40 [32m+[m
+ docs/architecture.md              |   36 [32m+[m
+ docs/free_tier_limits.md          |   70 [32m++[m
+ frontend/.env.example             |    6 [32m+[m
+ frontend/.gitignore               |   17 [32m+[m
+ frontend/README.md                |   24 [32m+[m
+ frontend/index.html               |   12 [32m+[m
+ frontend/package-lock.json        | 1500 [32m+++++++++++++++++++++++++++++++++++++[m
+ frontend/package.json             |   29 [32m+[m
+ frontend/src/App.tsx              |  180 [32m+++++[m
+ frontend/src/index.css            |   13 [32m+[m
+ frontend/src/main.tsx             |   10 [32m+[m
+ frontend/src/vite-env.d.ts        |    1 [32m+[m
+ frontend/tsconfig.app.json        |   22 [32m+[m
+ frontend/tsconfig.json            |    7 [32m+[m
+ frontend/tsconfig.node.json       |   19 [32m+[m
+ frontend/vite.config.ts           |   11 [32m+[m
+ 42 files changed, 2578 insertions(+)

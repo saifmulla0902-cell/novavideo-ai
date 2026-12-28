@@ -4,6 +4,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from app.core.config import get_settings
+from app.db import models  # noqa: F401 - register all SQLAlchemy models on Base.metadata
 from app.db.base import Base
 
 config = context.config
@@ -38,7 +39,7 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    section = config.get_section(config.config_section_name, {})
+    section = dict(config.get_section(config.config_ini_section, {}))
     section["sqlalchemy.url"] = _get_database_url()
 
     connectable = engine_from_config(
