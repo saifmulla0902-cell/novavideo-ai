@@ -33,10 +33,10 @@ interface NavItem {
 const SIDEBAR_ITEMS: NavItem[] = [
   { label: "Dashboard", to: "/app/dashboard", icon: LayoutDashboard },
   { label: "Video Studio", to: "/app/video-studio", icon: Video, soon: true },
-  { label: "Image Studio", to: "/app/image-studio", icon: Image, soon: true },
-  { label: "My Creations", to: "/app/creations", icon: Film, soon: true },
+  { label: "Image Studio", to: "/app/image-studio", icon: Image },
+  { label: "My Creations", to: "/app/creations", icon: Film },
   { label: "My Projects", to: "/app/projects", icon: FolderKanban, soon: true },
-  { label: "Generation History", to: "/app/history", icon: History, soon: true },
+  { label: "Generation History", to: "/app/history", icon: History },
   { label: "Credits", to: "/app/credits", icon: Coins },
   { label: "Profile", to: "/app/profile", icon: User },
   { label: "Settings", to: "/app/settings", icon: Settings },

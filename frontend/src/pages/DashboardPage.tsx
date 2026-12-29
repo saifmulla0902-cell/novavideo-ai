@@ -19,12 +19,18 @@ import {
   UserAvatar,
 } from "../components/ui";
 import { useAuth } from "../context/AuthContext";
-import { fetchCreditsBalance, type CreditsBalanceResponse } from "../lib/api";
+import {
+  fetchCreditsBalance,
+  fetchMediaList,
+  type CreditsBalanceResponse,
+  type MediaAssetOut,
+} from "../lib/api";
 import { formatBytes, formatCountdown } from "../lib/format";
 
 export function DashboardPage() {
   const { session, userState, syncing, refreshUserState } = useAuth();
   const [balanceData, setBalanceData] = useState<CreditsBalanceResponse | null>(null);
+  const [recentMedia, setRecentMedia] = useState<MediaAssetOut[]>([]);
   const [loadingCredits, setLoadingCredits] = useState(false);
   const [creditsError, setCreditsError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -39,8 +45,12 @@ export function DashboardPage() {
     setLoadingCredits(true);
     setCreditsError(null);
     try {
-      const data = await fetchCreditsBalance(session.access_token);
+      const [data, mediaRes] = await Promise.all([
+        fetchCreditsBalance(session.access_token),
+        fetchMediaList(session.access_token, { limit: 4 }),
+      ]);
       setBalanceData(data);
+      setRecentMedia(mediaRes.items);
     } catch (err) {
       setCreditsError(err instanceof Error ? err.message : "Failed to load credit balances.");
     } finally {
@@ -164,10 +174,12 @@ export function DashboardPage() {
           <div>
             <h2 className="text-base font-semibold text-zinc-100">Quick Creation Shortcuts</h2>
             <p className="mt-1 text-xs text-zinc-400">
-              AI generation providers connect in Phases 5–6.
+              Text-to-Image is live in Image Studio; Video Studio connects in Phase 6.
             </p>
           </div>
-          <ComingSoonBadge label="Generation Phases 5–6" />
+          <span className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-medium text-indigo-300">
+            Image Studio Live
+          </span>
         </div>
 
         <div className="mt-5 grid gap-4 md:grid-cols-2">
@@ -214,12 +226,46 @@ export function DashboardPage() {
               View all
             </Link>
           </div>
-          <EmptyStateCard
-            icon={Film}
-            badge="Phases 5–6"
-            title="No creations yet"
-            description="Generated images and videos saved automatically to private cloud storage will appear here."
-          />
+          {recentMedia.length > 0 ? (
+            <div className="grid grid-cols-2 gap-3">
+              {recentMedia.map((item) => (
+                <Link
+                  key={item.id}
+                  to="/app/creations"
+                  className="group overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950/80 transition hover:border-zinc-700"
+                >
+                  <div className="aspect-square overflow-hidden bg-zinc-950">
+                    {item.preview_url ? (
+                      <img
+                        src={item.preview_url}
+                        alt={item.prompt_snapshot}
+                        className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                      />
+                    ) : (
+                      <div className="flex h-full items-center justify-center text-xs text-zinc-500">
+                        <Image className="h-5 w-5" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="p-2.5">
+                    <p className="truncate text-[11px] font-medium text-zinc-200">
+                      {item.prompt_snapshot}
+                    </p>
+                    <p className="mt-0.5 text-[10px] text-zinc-500">
+                      {item.width}×{item.height} · {formatBytes(item.file_size_bytes)}
+                    </p>
+                  </div>
+                </Link>
+              ))}
+            </div>
+          ) : (
+            <EmptyStateCard
+              icon={Film}
+              badge="Automatic Cloud Saving"
+              title="No creations yet"
+              description="Generated images and videos saved automatically to private cloud storage will appear here."
+            />
+          )}
         </SurfaceCard>
 
         <SurfaceCard className="p-6">

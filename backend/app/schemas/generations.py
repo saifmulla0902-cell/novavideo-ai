@@ -1,0 +1,119 @@
+import uuid
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.schemas.common import UTCDatetime
+
+
+class ImageCapabilitiesResponse(BaseModel):
+    provider_name: str
+    model_id: str
+    is_configured: bool
+    provider_message: str
+    supported_aspect_ratios: list[str]
+    supported_qualities: list[str]
+    supports_negative_prompt: bool
+    max_prompt_length: int
+    storage_used_bytes: int
+    storage_cap_bytes: int
+
+
+class ImageGenerationRequest(BaseModel):
+    prompt: str = Field(min_length=3, max_length=1500)
+    quality: Literal["standard", "high_quality"] = "standard"
+    aspect_ratio: str = "1:1"
+    project_id: uuid.UUID | None = None
+    seed: int | None = Field(default=None, ge=0, le=2147483647)
+
+
+class MediaAssetOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    job_id: uuid.UUID | None
+    project_id: uuid.UUID | None
+    media_type: str
+    storage_bucket: str
+    storage_path: str
+    mime_type: str
+    file_size_bytes: int
+    width: int | None
+    height: int | None
+    duration_seconds: float | None
+    aspect_ratio: str | None
+    prompt_snapshot: str
+    settings_snapshot: dict
+    is_reported: bool
+    report_reason: str | None
+    created_at: UTCDatetime
+    preview_url: str | None = None
+    preview_error: str | None = None
+
+
+class GenerationJobOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    project_id: uuid.UUID | None
+    job_type: str
+    status: str
+    status_label: str
+    original_prompt: str
+    normalized_prompt: str | None
+    detected_language: str | None
+    provider_name: str | None
+    model_name: str | None
+    settings_json: dict
+    credit_cost: int
+    refunded: bool
+    error_message: str | None
+    duration_ms: int | None
+    started_at: UTCDatetime | None
+    completed_at: UTCDatetime | None
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
+    media: MediaAssetOut | None = None
+
+
+class GenerationCreateResponse(BaseModel):
+    job: GenerationJobOut
+    remaining_balance: int
+    replayed: bool
+
+
+class GenerationStatusResponse(BaseModel):
+    job: GenerationJobOut
+
+
+class GenerationListResponse(BaseModel):
+    items: list[GenerationJobOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class MediaListResponse(BaseModel):
+    items: list[MediaAssetOut]
+    total: int
+    limit: int
+    offset: int
+    storage_used_bytes: int
+    storage_cap_bytes: int
+
+
+class MediaDownloadResponse(BaseModel):
+    media_id: uuid.UUID
+    download_url: str
+    filename: str
+    mime_type: str
+    expires_at: UTCDatetime
+
+
+class MediaDeleteResponse(BaseModel):
+    deleted_id: uuid.UUID
+    storage_used_bytes: int
+
+
+class MediaReportRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)

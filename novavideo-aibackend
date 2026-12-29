@@ -1,55 +1,21 @@
-[33mcommit dd9221875a9620fc06088f324e23188fd59dcb87[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m)[m
+[33mcommit 04c58cf105e388eb91e620db6601063502463e93[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m)[m
 Author: Saif <saifmulla0902@gmail.com>
-Date:   Mon Dec 28 22:57:35 2026 +0530
+Date:   Tue Dec 29 16:48:34 2026 +0530
 
-    Phase 3: UI, Supabase auth, Google OAuth, migrations, wallets, and RLS
+    Phase 4: credit engine, row-locked reservations, exact refunds, and ledger UI
 
- backend/.env.example                               |   5 [32m+[m
- backend/alembic/env.py                             |   3 [32m+[m[31m-[m
- .../versions/0001_initial_schema_and_rls.py        | 607 [32m+++++++++++++++++++++[m
- .../alembic/versions/0002_seed_default_settings.py |  75 [32m+++[m
- backend/app/api/v1/auth.py                         |  27 [32m+[m
- backend/app/api/v1/router.py                       |   2 [32m+[m
- backend/app/core/config.py                         |  29 [32m+[m[31m-[m
- backend/app/core/security.py                       | 167 [32m++++++[m
- backend/app/db/models.py                           | 368 [32m+++++++++++++[m
- backend/app/db/session.py                          |  37 [32m++[m
- backend/app/schemas/__init__.py                    |   1 [32m+[m
- backend/app/schemas/auth.py                        |  53 [32m++[m
- backend/app/services/__init__.py                   |   1 [32m+[m
- backend/app/services/auth_service.py               | 182 [32m++++++[m
- backend/requirements.txt                           |   1 [32m+[m
- backend/tests/test_auth.py                         | 297 [32m++++++++++[m
- backend/tests/test_rls_postgres.py                 | 139 [32m+++++[m
- database/README.md                                 |  29 [32m+[m[31m-[m
- database/verify_rls.sql                            |  41 [32m++[m
- docs/PHASE_CHECKLIST.md                            |  22 [32m+[m[31m-[m
- frontend/.env.example                              |   4 [32m+[m[31m-[m
- frontend/package-lock.json                         | 108 [32m++++[m
- frontend/package.json                              |   1 [32m+[m
- frontend/src/App.tsx                               | 222 [32m++[m[31m------[m
- frontend/src/components/ProtectedRoute.tsx         |  25 [32m+[m
- frontend/src/components/ui.tsx                     | 175 [32m++++++[m
- frontend/src/context/AuthContext.tsx               | 209 [32m+++++++[m
- frontend/src/index.css                             |   4 [32m+[m
- frontend/src/layouts/AppLayout.tsx                 | 276 [32m++++++++++[m
- frontend/src/lib/api.ts                            | 115 [32m++++[m
- frontend/src/lib/format.ts                         |  35 [32m++[m
- frontend/src/lib/supabase.ts                       |  20 [32m+[m
- frontend/src/pages/AdminPanelPage.tsx              | 137 [32m+++++[m
- frontend/src/pages/AuthCallbackPage.tsx            |  86 [32m+++[m
- frontend/src/pages/CreditsPage.tsx                 | 162 [32m++++++[m
- frontend/src/pages/DashboardPage.tsx               | 261 [32m+++++++++[m
- frontend/src/pages/GenerationHistoryPage.tsx       |  73 [32m+++[m
- frontend/src/pages/HelpCenterPage.tsx              |  65 [32m+++[m
- frontend/src/pages/ImageStudioPage.tsx             | 152 [32m++++++[m
- frontend/src/pages/LandingPage.tsx                 | 512 [32m+++++++++++++++++[m
- frontend/src/pages/LoginPage.tsx                   |  99 [32m++++[m
- frontend/src/pages/MyCreationsPage.tsx             |  64 [32m+++[m
- frontend/src/pages/MyProjectsPage.tsx              |  60 [32m++[m
- frontend/src/pages/NotFoundPage.tsx                |  37 [32m++[m
- frontend/src/pages/ProfilePage.tsx                 | 121 [32m++++[m
- frontend/src/pages/SettingsPage.tsx                | 194 [32m+++++++[m
- frontend/src/pages/VideoStudioPage.tsx             | 246 [32m+++++++++[m
- novavideo-aibackend                                |  49 [32m++[m
- 48 files changed, 5413 insertions(+), 185 deletions(-)
+ backend/app/api/v1/credits.py          |  57 [32m+++[m
+ backend/app/api/v1/generations.py      |  19 [32m+[m
+ backend/app/api/v1/router.py           |   4 [32m+[m
+ backend/app/schemas/auth.py            |  13 [32m+[m[31m-[m
+ backend/app/schemas/common.py          |  14 [32m+[m
+ backend/app/schemas/credits.py         |  76 [32m++++[m
+ backend/app/services/auth_service.py   |  25 [32m+[m[31m-[m
+ backend/app/services/credit_service.py | 666 [32m+++++++++++++++++++++++++++++++++[m
+ backend/tests/test_credits.py          | 516 [32m+++++++++++++++++++++++++[m
+ docs/PHASE_CHECKLIST.md                |  14 [32m+[m[31m-[m
+ frontend/src/lib/api.ts                | 126 [32m+++++++[m
+ frontend/src/pages/CreditsPage.tsx     | 445 [32m++++++++++++++++++[m[31m----[m
+ frontend/src/pages/DashboardPage.tsx   |  72 [32m+++[m[31m-[m
+ novavideo-aibackend                    |  98 [32m++[m[31m---[m
+ 14 files changed, 1995 insertions(+), 150 deletions(-)

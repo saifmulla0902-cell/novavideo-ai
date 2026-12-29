@@ -1,64 +1,418 @@
+import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router";
-import { Download, Eye, Film, FolderPlus, Trash2, Video } from "lucide-react";
 import {
-  ComingSoonBadge,
+  AlertCircle,
+  Download,
+  Eye,
+  Film,
+  Flag,
+  FolderPlus,
+  HardDrive,
+  Image,
+  RefreshCw,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
   DisabledActionButton,
   EmptyStateCard,
   PageHeader,
   SurfaceCard,
 } from "../components/ui";
+import { useAuth } from "../context/AuthContext";
+import {
+  deleteMediaItem,
+  fetchMediaDownloadUrl,
+  fetchMediaList,
+  reportMediaItem,
+  type MediaAssetOut,
+} from "../lib/api";
+import { formatBytes, formatTimestamp } from "../lib/format";
 
 export function MyCreationsPage() {
+  const { session, refreshUserState } = useAuth();
+  const accessToken = session?.access_token;
+
+  const [items, setItems] = useState<MediaAssetOut[]>([]);
+  const [total, setTotal] = useState(0);
+  const [storageUsed, setStorageUsed] = useState(0);
+  const [storageCap, setStorageCap] = useState(52_428_800);
+  const [mediaFilter, setMediaFilter] = useState<"all" | "image" | "video">("all");
+
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [previewItem, setPreviewItem] = useState<MediaAssetOut | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [reportingItem, setReportingItem] = useState<MediaAssetOut | null>(null);
+  const [reportReason, setReportReason] = useState("");
+
+  const loadMedia = useCallback(async () => {
+    if (!accessToken) return;
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetchMediaList(accessToken, { media_type: mediaFilter, limit: 30 });
+      setItems(res.items);
+      setTotal(res.total);
+      setStorageUsed(res.storage_used_bytes);
+      setStorageCap(res.storage_cap_bytes);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to load saved creations.");
+    } finally {
+      setLoading(false);
+    }
+  }, [accessToken, mediaFilter]);
+
+  useEffect(() => {
+    void loadMedia();
+  }, [loadMedia]);
+
+  const handleDownload = async (item: MediaAssetOut) => {
+    if (!accessToken) return;
+    setBusyId(item.id);
+    setErrorMsg(null);
+    try {
+      const dl = await fetchMediaDownloadUrl(accessToken, item.id);
+      const anchor = document.createElement("a");
+      anchor.href = dl.download_url;
+      anchor.download = dl.filename;
+      anchor.rel = "noopener noreferrer";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Could not generate download link.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (item: MediaAssetOut) => {
+    if (!accessToken) return;
+    if (!window.confirm("Delete this media permanently from private cloud storage?")) return;
+    setBusyId(item.id);
+    setErrorMsg(null);
+    try {
+      const res = await deleteMediaItem(accessToken, item.id);
+      setItems((prev) => prev.filter((x) => x.id !== item.id));
+      setTotal((t) => Math.max(0, t - 1));
+      setStorageUsed(res.storage_used_bytes);
+      if (previewItem?.id === item.id) setPreviewItem(null);
+      await refreshUserState();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to delete media.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleReportSubmit = async () => {
+    if (!accessToken || !reportingItem || reportReason.trim().length < 3) return;
+    setBusyId(reportingItem.id);
+    setErrorMsg(null);
+    try {
+      const updated = await reportMediaItem(accessToken, reportingItem.id, reportReason.trim());
+      setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+      setReportingItem(null);
+      setReportReason("");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to submit report.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <PageHeader
         eyebrow="Library"
         title="My Creations"
-        description="Browse saved cloud images and videos with thumbnails, original prompts, creation dates, duration, resolution, and aspect ratio."
-        actions={<ComingSoonBadge label="Phases 5–6 · Coming soon" />}
+        description="Browse saved private cloud images and videos with signed previews, prompts, dimensions, and signed downloads."
+        actions={
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void loadMedia()}
+            className="inline-flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            <span>Refresh</span>
+          </button>
+        }
       />
 
-      {/* Action Capabilities Bar (Disabled until media exists) */}
+      {/* Filter & Storage Summary */}
       <SurfaceCard className="p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="text-xs text-zinc-400">
-            Item actions available once cloud assets are created:
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap gap-2">
-            <DisabledActionButton label="Preview" icon={Eye} />
-            <DisabledActionButton label="Download" icon={Download} />
-            <DisabledActionButton label="Add to project" icon={FolderPlus} />
-            <DisabledActionButton label="Delete" icon={Trash2} />
+            {(
+              [
+                { id: "all", label: `All (${total})` },
+                { id: "image", label: "Images" },
+                { id: "video", label: "Videos (Phase 6)" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setMediaFilter(tab.id)}
+                className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                  mediaFilter === tab.id
+                    ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
+                    : "border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2 text-xs text-zinc-400">
+            <HardDrive className="h-4 w-4 text-indigo-400" />
+            <span>Private storage:</span>
+            <span className="font-mono text-zinc-200">
+              {formatBytes(storageUsed)} / {formatBytes(storageCap)}
+            </span>
           </div>
         </div>
       </SurfaceCard>
 
-      {/* Metadata Schema Notice + Proper Empty State */}
-      <SurfaceCard className="p-6">
-        <EmptyStateCard
-          icon={Film}
-          badge="Automatic Cloud Saving · Phases 5–6"
-          title="No creations saved yet"
-          description="Every completed image or video will display its thumbnail, prompt, creation date, duration, resolution, and aspect ratio — accessible after logout and across devices via signed URLs."
-          action={
-            <div className="flex flex-wrap justify-center gap-3">
-              <Link
-                to="/app/video-studio"
-                className="inline-flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-800 px-4 py-2 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700"
-              >
-                <Video className="h-3.5 w-3.5 text-indigo-400" />
-                Go to Video Studio
-              </Link>
+      {errorMsg && (
+        <div className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
+      {items.length > 0 ? (
+        <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+          {items.map((item) => {
+            const lang =
+              typeof item.settings_snapshot?.detected_language === "string"
+                ? item.settings_snapshot.detected_language
+                : null;
+            const qualityLabel =
+              typeof item.settings_snapshot?.quality === "string"
+                ? item.settings_snapshot.quality
+                : "standard";
+
+            return (
+              <SurfaceCard key={item.id} className="flex flex-col overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setPreviewItem(item)}
+                  className="group relative aspect-square w-full overflow-hidden bg-zinc-950 text-left"
+                >
+                  {item.preview_url ? (
+                    <img
+                      src={item.preview_url}
+                      alt={item.prompt_snapshot}
+                      className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.02]"
+                    />
+                  ) : (
+                    <div className="flex h-full flex-col items-center justify-center p-4 text-center text-xs text-zinc-500">
+                      <Image className="mb-2 h-6 w-6 text-zinc-600" />
+                      <span>{item.preview_error || "Signed preview unavailable"}</span>
+                    </div>
+                  )}
+                  <span className="absolute top-3 left-3 rounded-md border border-zinc-700/80 bg-zinc-950/85 px-2 py-0.5 text-[10px] font-medium uppercase text-zinc-200 backdrop-blur-xs">
+                    {item.media_type}
+                  </span>
+                  {item.is_reported && (
+                    <span className="absolute top-3 right-3 rounded-md border border-amber-500/40 bg-amber-950/90 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                      Reported
+                    </span>
+                  )}
+                </button>
+
+                <div className="flex flex-1 flex-col justify-between space-y-4 p-4">
+                  <div className="space-y-2">
+                    <p className="line-clamp-2 text-xs font-medium text-zinc-100">
+                      {item.prompt_snapshot}
+                    </p>
+                    <div className="flex flex-wrap gap-1.5 text-[11px] text-zinc-400">
+                      <span>{item.width && item.height ? `${item.width}×${item.height}` : "—"}</span>
+                      <span>·</span>
+                      <span>{item.aspect_ratio || "1:1"}</span>
+                      <span>·</span>
+                      <span>{qualityLabel}</span>
+                      {lang && (
+                        <>
+                          <span>·</span>
+                          <span>{lang}</span>
+                        </>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-zinc-500">
+                      {formatTimestamp(item.created_at)} · {formatBytes(item.file_size_bytes)}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 border-t border-zinc-800/80 pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewItem(item)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800/90 px-2.5 py-1.5 text-[11px] font-medium text-zinc-100 transition hover:bg-zinc-700"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      <span>Preview</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === item.id}
+                      onClick={() => void handleDownload(item)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800/90 px-2.5 py-1.5 text-[11px] font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:opacity-50"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Download</span>
+                    </button>
+                    <DisabledActionButton label="Project (Phase 7)" icon={FolderPlus} />
+                    <button
+                      type="button"
+                      disabled={busyId === item.id}
+                      onClick={() => {
+                        setReportingItem(item);
+                        setReportReason("");
+                      }}
+                      title="Report content issue"
+                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-400 transition hover:border-amber-500/40 hover:text-amber-300"
+                    >
+                      <Flag className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === item.id}
+                      onClick={() => void handleDelete(item)}
+                      title="Delete permanently"
+                      className="ml-auto inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-[11px] text-rose-400 transition hover:border-rose-500/40 hover:bg-rose-500/10 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Delete</span>
+                    </button>
+                  </div>
+                </div>
+              </SurfaceCard>
+            );
+          })}
+        </div>
+      ) : (
+        <SurfaceCard className="p-6">
+          <EmptyStateCard
+            icon={Film}
+            badge="Private Supabase Storage"
+            title="No creations saved yet"
+            description="Generated images save automatically to private cloud storage and appear here across logouts and devices."
+            action={
               <Link
                 to="/app/image-studio"
-                className="inline-flex items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800"
+                className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-indigo-500 to-violet-600 px-4 py-2 text-xs font-medium text-white transition hover:from-indigo-400 hover:to-violet-500"
               >
-                Go to Image Studio
+                <Image className="h-3.5 w-3.5" />
+                <span>Create in Image Studio</span>
               </Link>
+            }
+          />
+        </SurfaceCard>
+      )}
+
+      {/* Preview Modal */}
+      {previewItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-3xl overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
+              <h3 className="text-sm font-semibold text-zinc-100">Creation Preview</h3>
+              <button
+                type="button"
+                onClick={() => setPreviewItem(null)}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                aria-label="Close preview"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
-          }
-        />
-      </SurfaceCard>
+            <div className="max-h-[65vh] overflow-auto bg-black/60 p-4 text-center">
+              {previewItem.preview_url ? (
+                <img
+                  src={previewItem.preview_url}
+                  alt={previewItem.prompt_snapshot}
+                  className="mx-auto max-h-[55vh] rounded-lg object-contain"
+                />
+              ) : (
+                <p className="py-12 text-xs text-zinc-400">Preview unavailable</p>
+              )}
+            </div>
+            <div className="space-y-3 border-t border-zinc-800 p-5 text-xs">
+              <p className="text-zinc-200">{previewItem.prompt_snapshot}</p>
+              {typeof previewItem.settings_snapshot?.normalized_prompt === "string" &&
+                previewItem.settings_snapshot.normalized_prompt !== previewItem.prompt_snapshot && (
+                  <p className="text-[11px] text-zinc-400">
+                    Normalized prompt:{" "}
+                    <span className="text-zinc-300">
+                      {previewItem.settings_snapshot.normalized_prompt}
+                    </span>
+                  </p>
+                )}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <span className="text-zinc-500">
+                  {previewItem.width}×{previewItem.height} · {previewItem.aspect_ratio} ·{" "}
+                  {formatBytes(previewItem.file_size_bytes)} ·{" "}
+                  {formatTimestamp(previewItem.created_at)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleDownload(previewItem)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-500 px-4 py-2 font-medium text-white hover:bg-indigo-400"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Report Modal */}
+      {reportingItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md space-y-4 rounded-2xl border border-zinc-800 bg-zinc-950 p-5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-zinc-100">Report Generated Media</h3>
+              <button
+                type="button"
+                onClick={() => setReportingItem(null)}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={reportReason}
+              onChange={(e) => setReportReason(e.target.value)}
+              placeholder="Describe the safety or quality issue..."
+              className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setReportingItem(null)}
+                className="rounded-xl border border-zinc-800 px-3.5 py-2 text-xs text-zinc-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={reportReason.trim().length < 3 || busyId === reportingItem.id}
+                onClick={() => void handleReportSubmit()}
+                className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+              >
+                Submit Report
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,0 +1,72 @@
+from fastapi import APIRouter, Depends, HTTPException, status
+
+from app.core.config import Settings, get_settings
+from app.core.security import AuthenticatedUser, get_current_user
+from app.providers.base import ProviderExecutionError, ProviderQuotaError
+from app.providers.cloudflare import CloudflareImageProvider
+from app.schemas.prompts import (
+    PromptAnalysisResponse,
+    PromptRequest,
+    SupportedLanguagesResponse,
+)
+from app.services.moderation_service import check_text_safety
+from app.services.prompt_service import get_supported_languages, normalize_prompt
+
+router = APIRouter(tags=["prompts"])
+
+
+def get_prompt_ai_client(settings: Settings = Depends(get_settings)) -> CloudflareImageProvider:
+    return CloudflareImageProvider(settings)
+
+
+def _analyze_impl(
+    payload: PromptRequest,
+    ai_client: CloudflareImageProvider,
+) -> PromptAnalysisResponse:
+    try:
+        normalized = normalize_prompt(payload.prompt, ai_client=ai_client)
+        safety_orig = check_text_safety(normalized.original_prompt, ai_client=ai_client)
+        safety_final = safety_orig
+        if safety_orig.is_safe and normalized.was_translated:
+            safety_final = check_text_safety(normalized.normalized_prompt, ai_client=ai_client)
+    except ProviderQuotaError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+    except ProviderExecutionError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+    return PromptAnalysisResponse(
+        original_prompt=normalized.original_prompt,
+        normalized_prompt=normalized.normalized_prompt,
+        detected_language=normalized.detected_language,
+        detected_language_name=normalized.detected_language_name,
+        was_translated=normalized.was_translated,
+        used_ai_normalization=normalized.used_ai_normalization,
+        is_safe=safety_final.is_safe,
+        moderation_reason=safety_final.reason,
+    )
+
+
+@router.get("/languages/supported", response_model=SupportedLanguagesResponse)
+def list_supported_languages() -> SupportedLanguagesResponse:
+    """List languages handled by prompt detection and normalization."""
+    return SupportedLanguagesResponse(languages=get_supported_languages())
+
+
+@router.post("/prompts/analyze", response_model=PromptAnalysisResponse)
+def analyze_prompt(
+    payload: PromptRequest,
+    _current_user: AuthenticatedUser = Depends(get_current_user),
+    ai_client: CloudflareImageProvider = Depends(get_prompt_ai_client),
+) -> PromptAnalysisResponse:
+    """Detect language, normalize prompt, and evaluate safety without deducting credits."""
+    return _analyze_impl(payload, ai_client)
+
+
+@router.post("/prompts/normalize", response_model=PromptAnalysisResponse)
+def normalize_prompt_endpoint(
+    payload: PromptRequest,
+    _current_user: AuthenticatedUser = Depends(get_current_user),
+    ai_client: CloudflareImageProvider = Depends(get_prompt_ai_client),
+) -> PromptAnalysisResponse:
+    """Normalize multilingual prompt into English while preserving user intent."""
+    return _analyze_impl(payload, ai_client)

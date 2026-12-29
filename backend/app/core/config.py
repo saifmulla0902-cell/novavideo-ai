@@ -1,14 +1,17 @@
 import json
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables or backend/.env."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(BACKEND_ENV_FILE),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -31,6 +34,8 @@ class Settings(BaseSettings):
     CLOUDFLARE_ACCOUNT_ID: str | None = None
     CLOUDFLARE_API_TOKEN: str | None = None
     CLOUDFLARE_IMAGE_MODEL: str = "@cf/black-forest-labs/flux-1-schnell"
+    CLOUDFLARE_TEXT_MODEL: str = "@cf/meta/llama-3.1-8b-instruct-fast"
+    CLOUDFLARE_MODERATION_MODEL: str = "@cf/meta/llama-guard-3-8b"
 
     HF_TOKEN: str | None = None
     HF_VIDEO_SPACE: str | None = None

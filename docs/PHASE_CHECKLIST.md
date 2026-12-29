@@ -40,10 +40,20 @@
 - [x] Start `uvicorn` and verify Dashboard & Credits UI (`balance`, `countdown`, `quote`, `history`) in browser (confirmed by user)
 
 ## Phase 5: Text-to-Image, Moderation, Cloud Storage, History, Downloads
-- [ ] Waiting for Phase 4 commit before writing Phase 5 files
+- [x] Implement `ImageProvider` interface (`providers/base.py`) and `CloudflareImageProvider` (`providers/cloudflare.py`) with `@cf/black-forest-labs/flux-1-schnell` (`1:1`, `standard` 4 steps / `high_quality` 8 steps)
+- [x] Keep `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` as empty placeholders in `backend/.env` & `backend/.env.example`, and document verified Cloudflare model limits in `docs/free_tier_limits.md`
+- [x] Implement multilingual prompt detection (`en`, `hi`, `hi-Latn`, `mr`, `gu`, `bn`, `ta`, `te`, `kn`, `ml`, `pa`, `ur`, `ar`, `es`, `fr`, `de`, `ja`, `ko`, `zh`), Workers AI normalization (`@cf/meta/llama-3.1-8b-instruct-fast`), and safety moderation (`@cf/meta/llama-guard-3-8b` + deterministic rules)
+- [x] Implement private Supabase Storage integration (`storage_service.py`), 50 MB per-user storage cap, signed previews/downloads, delete quota reclaim, and media reporting
+- [x] Implement persistent image generation flow (`POST /api/v1/generations/image`, status polling, history, media endpoints, and startup interrupted-job recovery refunding once)
+- [x] Make Image Studio (Text-to-Image only; Image-to-Image kept disabled Phase 7), My Creations, Generation History, Dashboard Recent Creations, and signed downloads live
+- [ ] Run final backend `pytest -v` and frontend `npm run build` after latest fixes
+- [x] Live Cloudflare Workers AI verification reported working by user (Phase 5 complete)
 
 ## Phase 6: Text-to-Video with Persistent Job Queue
-- [ ] Pending
+- [ ] Step 1: Create free Hugging Face Read access token and configure `HF_TOKEN` & `HF_VIDEO_SPACE` in `backend/.env`
+- [ ] Step 2: Verify live Wan-family ZeroGPU Space API, durations, resolutions, aspect ratios, and GPU quota
+- [ ] Step 3: Implement `VideoProvider` (`gradio_client`), queue worker, concurrency=1, timeout/recovery, safety check, and exact refunds
+- [ ] Step 4: Test failure/refund logic and run 1 real Text-to-Video end-to-end verification
 
 ## Phase 7: Image Editing, Image-to-Video, Projects, Scene Builder
 - [ ] Pending

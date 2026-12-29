@@ -239,3 +239,281 @@ export async function fetchGenerationQuote(
   }
   return (await res.json()) as QuoteResponse;
 }
+
+export interface ImageCapabilitiesResponse {
+  provider_name: string;
+  model_id: string;
+  is_configured: boolean;
+  provider_message: string;
+  supported_aspect_ratios: string[];
+  supported_qualities: string[];
+  supports_negative_prompt: boolean;
+  max_prompt_length: number;
+  storage_used_bytes: number;
+  storage_cap_bytes: number;
+}
+
+export interface MediaAssetOut {
+  id: string;
+  job_id: string | null;
+  project_id: string | null;
+  media_type: "image" | "video";
+  storage_bucket: string;
+  storage_path: string;
+  mime_type: string;
+  file_size_bytes: number;
+  width: number | null;
+  height: number | null;
+  duration_seconds: number | null;
+  aspect_ratio: string | null;
+  prompt_snapshot: string;
+  settings_snapshot: Record<string, unknown>;
+  is_reported: boolean;
+  report_reason: string | null;
+  created_at: string;
+  preview_url: string | null;
+  preview_error: string | null;
+}
+
+export interface GenerationJobOut {
+  id: string;
+  project_id: string | null;
+  job_type: string;
+  status: string;
+  status_label: string;
+  original_prompt: string;
+  normalized_prompt: string | null;
+  detected_language: string | null;
+  provider_name: string | null;
+  model_name: string | null;
+  settings_json: Record<string, unknown>;
+  credit_cost: number;
+  refunded: boolean;
+  error_message: string | null;
+  duration_ms: number | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  media: MediaAssetOut | null;
+}
+
+export interface GenerationCreateResponse {
+  job: GenerationJobOut;
+  remaining_balance: number;
+  replayed: boolean;
+}
+
+export interface GenerationStatusResponse {
+  job: GenerationJobOut;
+}
+
+export interface GenerationListResponse {
+  items: GenerationJobOut[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface MediaListResponse {
+  items: MediaAssetOut[];
+  total: number;
+  limit: number;
+  offset: number;
+  storage_used_bytes: number;
+  storage_cap_bytes: number;
+}
+
+export interface MediaDownloadResponse {
+  media_id: string;
+  download_url: string;
+  filename: string;
+  mime_type: string;
+  expires_at: string;
+}
+
+export interface MediaDeleteResponse {
+  deleted_id: string;
+  storage_used_bytes: number;
+}
+
+export interface PromptAnalysisResponse {
+  original_prompt: string;
+  normalized_prompt: string;
+  detected_language: string;
+  detected_language_name: string;
+  was_translated: boolean;
+  used_ai_normalization: boolean;
+  is_safe: boolean;
+  moderation_reason: string | null;
+}
+
+export async function fetchImageCapabilities(
+  accessToken: string,
+): Promise<ImageCapabilitiesResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/generations/image/capabilities`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as ImageCapabilitiesResponse;
+}
+
+export async function analyzePromptText(
+  accessToken: string,
+  prompt: string,
+): Promise<PromptAnalysisResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/prompts/analyze`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ prompt }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as PromptAnalysisResponse;
+}
+
+export async function createImageGeneration(
+  accessToken: string,
+  payload: {
+    prompt: string;
+    quality: "standard" | "high_quality";
+    aspect_ratio: string;
+    project_id?: string | null;
+  },
+  idempotencyKey: string,
+): Promise<GenerationCreateResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/generations/image`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as GenerationCreateResponse;
+}
+
+export async function fetchGenerationStatus(
+  accessToken: string,
+  jobId: string,
+): Promise<GenerationStatusResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/generations/${jobId}/status`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as GenerationStatusResponse;
+}
+
+export async function fetchGenerationsHistory(
+  accessToken: string,
+  params?: { media_type?: string; status?: string; limit?: number; offset?: number },
+): Promise<GenerationListResponse> {
+  const query = new URLSearchParams();
+  if (params?.media_type) query.set("media_type", params.media_type);
+  if (params?.status) query.set("status", params.status);
+  if (params?.limit) query.set("limit", String(params.limit));
+  if (params?.offset) query.set("offset", String(params.offset));
+  const qs = query.toString();
+
+  const res = await fetch(`${API_BASE_URL}/api/v1/history${qs ? `?${qs}` : ""}`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as GenerationListResponse;
+}
+
+export async function fetchMediaList(
+  accessToken: string,
+  params?: { media_type?: string; limit?: number; offset?: number },
+): Promise<MediaListResponse> {
+  const query = new URLSearchParams();
+  if (params?.media_type) query.set("media_type", params.media_type);
+  if (params?.limit) query.set("limit", String(params.limit));
+  if (params?.offset) query.set("offset", String(params.offset));
+  const qs = query.toString();
+
+  const res = await fetch(`${API_BASE_URL}/api/v1/media${qs ? `?${qs}` : ""}`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as MediaListResponse;
+}
+
+export async function fetchMediaDownloadUrl(
+  accessToken: string,
+  mediaId: string,
+): Promise<MediaDownloadResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/media/${mediaId}/download`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as MediaDownloadResponse;
+}
+
+export async function deleteMediaItem(
+  accessToken: string,
+  mediaId: string,
+): Promise<MediaDeleteResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/media/${mediaId}`, {
+    method: "DELETE",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as MediaDeleteResponse;
+}
+
+export async function reportMediaItem(
+  accessToken: string,
+  mediaId: string,
+  reason: string,
+): Promise<MediaAssetOut> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/media/${mediaId}/report`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ reason }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as MediaAssetOut;
+}

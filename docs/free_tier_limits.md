@@ -35,7 +35,7 @@ All limits below were verified from official provider documentation before imple
     - Input format: `multipart/form-data`, fixed **4 steps** (not adjustable), supports `prompt`, `width`, `height`, and up to 4 reference images.
   - **Content Moderation / Prompt Normalization Candidates on Workers AI:**
     - `@cf/meta/llama-guard-3-8b` (safety classification): ~44,003 Neurons / 1M input tokens, ~2,730 Neurons / 1M output tokens (tiny per prompt: <10 Neurons per check).
-    - `@cf/meta/llama-3.1-8b-instruct` (or `@cf/meta/nllb-200-distilled-600m` for translation) sharing the same 10,000 Neurons/day pool.
+    - `@cf/meta/llama-3.1-8b-instruct-fast` (multilingual detection & normalization to English; fast FP8/quantized variant priced ~4,119 Neurons / 1M input tokens and ~34,868 Neurons / 1M output tokens) sharing the same 10,000 Neurons/day free pool. Only invoked on non-English or mixed-language prompts so ASCII English prompts cost 0 text Neurons.
 
 ---
 
