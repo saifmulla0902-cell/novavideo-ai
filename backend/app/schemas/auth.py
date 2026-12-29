@@ -1,7 +1,8 @@
 import uuid
-from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict
+
+from app.schemas.common import UTCDatetime
 
 
 class ProfileOut(BaseModel):
@@ -13,9 +14,9 @@ class ProfileOut(BaseModel):
     avatar_url: str | None
     auth_provider: str
     storage_used_bytes: int
-    signup_cycle_anchor: datetime
-    last_login_at: datetime
-    created_at: datetime
+    signup_cycle_anchor: UTCDatetime
+    last_login_at: UTCDatetime
+    created_at: UTCDatetime
 
 
 class WalletOut(BaseModel):
@@ -25,8 +26,8 @@ class WalletOut(BaseModel):
     wallet_type: str
     balance: int
     daily_allowance: int
-    cycle_started_at: datetime
-    next_reset_at: datetime
+    cycle_started_at: UTCDatetime
+    next_reset_at: UTCDatetime
 
 
 class WalletsSummaryOut(BaseModel):

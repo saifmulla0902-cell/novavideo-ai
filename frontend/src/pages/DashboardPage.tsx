@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router";
 import {
   ArrowRight,
@@ -19,10 +19,14 @@ import {
   UserAvatar,
 } from "../components/ui";
 import { useAuth } from "../context/AuthContext";
+import { fetchCreditsBalance, type CreditsBalanceResponse } from "../lib/api";
 import { formatBytes, formatCountdown } from "../lib/format";
 
 export function DashboardPage() {
-  const { userState, syncing, refreshUserState } = useAuth();
+  const { session, userState, syncing, refreshUserState } = useAuth();
+  const [balanceData, setBalanceData] = useState<CreditsBalanceResponse | null>(null);
+  const [loadingCredits, setLoadingCredits] = useState(false);
+  const [creditsError, setCreditsError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -30,9 +34,35 @@ export function DashboardPage() {
     return () => window.clearInterval(timer);
   }, []);
 
+  const loadBalances = useCallback(async () => {
+    if (!session?.access_token) return;
+    setLoadingCredits(true);
+    setCreditsError(null);
+    try {
+      const data = await fetchCreditsBalance(session.access_token);
+      setBalanceData(data);
+    } catch (err) {
+      setCreditsError(err instanceof Error ? err.message : "Failed to load credit balances.");
+    } finally {
+      setLoadingCredits(false);
+    }
+  }, [session?.access_token]);
+
+  useEffect(() => {
+    if (session?.access_token && userState) {
+      void loadBalances();
+    }
+  }, [loadBalances, session?.access_token, userState]);
+
+  const handleSyncAll = async () => {
+    await refreshUserState();
+    await loadBalances();
+  };
+
   const profile = userState?.profile ?? null;
-  const videoWallet = userState?.wallets.video ?? null;
-  const imageWallet = userState?.wallets.image ?? null;
+  const videoWallet = balanceData?.video ?? userState?.wallets.video ?? null;
+  const imageWallet = balanceData?.image ?? userState?.wallets.image ?? null;
+  const dailyUsage = balanceData?.app_daily_usage ?? null;
   const defaultProject = userState?.default_project ?? null;
 
   return (
@@ -44,15 +74,21 @@ export function DashboardPage() {
         actions={
           <button
             type="button"
-            disabled={syncing}
-            onClick={() => void refreshUserState()}
+            disabled={syncing || loadingCredits}
+            onClick={() => void handleSyncAll()}
             className="inline-flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing || loadingCredits ? "animate-spin" : ""}`} />
             <span>Sync Balance</span>
           </button>
         }
       />
+
+      {creditsError && (
+        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
+          {creditsError}
+        </div>
+      )}
 
       {/* User Profile + Wallets + Reset Countdown */}
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -89,7 +125,7 @@ export function DashboardPage() {
           <p className="mt-1 text-xs text-zinc-500">
             {videoWallet
               ? `Daily allowance: ${videoWallet.daily_allowance} / 24h`
-              : "Syncing wallet..."}
+              : "Loading wallet..."}
           </p>
         </SurfaceCard>
 
@@ -104,7 +140,7 @@ export function DashboardPage() {
           <p className="mt-1 text-xs text-zinc-500">
             {imageWallet
               ? `Daily allowance: ${imageWallet.daily_allowance} / 24h`
-              : "Syncing wallet..."}
+              : "Loading wallet..."}
           </p>
         </SurfaceCard>
 
@@ -229,8 +265,8 @@ export function DashboardPage() {
             <HardDrive className="h-4 w-4 text-indigo-400" />
             <h2 className="text-base font-semibold text-zinc-100">Usage Information</h2>
           </div>
-          <Link to="/app/settings" className="text-xs font-medium text-indigo-400 hover:text-indigo-300">
-            Check live backend health
+          <Link to="/app/credits" className="text-xs font-medium text-indigo-400 hover:text-indigo-300">
+            View credit ledger &amp; pricing
           </Link>
         </div>
 
@@ -243,16 +279,18 @@ export function DashboardPage() {
             <p className="mt-1 text-[11px] text-zinc-500">Per-user cap protecting 1 GB free bucket</p>
           </div>
           <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
-            <p className="text-xs text-zinc-400">Account Roles</p>
+            <p className="text-xs text-zinc-400">App Daily Image Quota</p>
             <p className="mt-1.5 font-mono text-lg font-medium text-zinc-200">
-              {userState?.roles.join(", ") ?? "—"}
+              {dailyUsage ? `${dailyUsage.image_used} / ${dailyUsage.image_limit}` : "—"}
             </p>
-            <p className="mt-1 text-[11px] text-zinc-500">Enforced by PostgreSQL RLS &amp; JWT</p>
+            <p className="mt-1 text-[11px] text-zinc-500">Backend limit in system_settings</p>
           </div>
           <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
-            <p className="text-xs text-zinc-400">App-Wide Free Quota</p>
-            <p className="mt-1.5 font-mono text-lg font-medium text-zinc-200">Phase 4</p>
-            <p className="mt-1 text-[11px] text-zinc-500">Daily cap enforcement activates in Phase 4</p>
+            <p className="text-xs text-zinc-400">App Daily Video Quota</p>
+            <p className="mt-1.5 font-mono text-lg font-medium text-zinc-200">
+              {dailyUsage ? `${dailyUsage.video_used} / ${dailyUsage.video_limit}` : "—"}
+            </p>
+            <p className="mt-1 text-[11px] text-zinc-500">Protects free ZeroGPU daily pool</p>
           </div>
         </div>
       </SurfaceCard>

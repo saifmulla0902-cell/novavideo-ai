@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import uuid
 
 from fastapi import HTTPException, status
@@ -16,10 +16,12 @@ from app.schemas.auth import (
     WalletOut,
     WalletsSummaryOut,
 )
-
-DAILY_VIDEO_CREDITS = 20
-DAILY_IMAGE_CREDITS = 20
-RESET_INTERVAL = timedelta(hours=24)
+from app.services.credit_service import (
+    DAILY_IMAGE_CREDITS,
+    DAILY_VIDEO_CREDITS,
+    RESET_INTERVAL,
+    apply_due_reset_to_wallet,
+)
 
 
 def _load_user_state(db: Session, user_id: uuid.UUID) -> AuthUserStateResponse | None:
@@ -168,13 +170,24 @@ def sync_authenticated_user(db: Session, auth_user: AuthenticatedUser) -> AuthSy
             if existing_profile is None:
                 raise
 
-    # Returning login: update metadata & login timestamp only; never reset credits
+    # Returning login: update metadata & login timestamp only; only apply reset if 24h elapsed
     existing_profile.email = auth_user.email
     if auth_user.full_name is not None:
         existing_profile.full_name = auth_user.full_name
     if auth_user.avatar_url is not None:
         existing_profile.avatar_url = auth_user.avatar_url
     existing_profile.last_login_at = now
+
+    wallets = list(
+        db.scalars(
+            select(CreditWallet)
+            .where(CreditWallet.user_id == auth_user.user_id)
+            .with_for_update()
+        )
+    )
+    for wallet in wallets:
+        apply_due_reset_to_wallet(db, wallet, now)
+
     db.commit()
 
     state = _load_user_state(db, auth_user.user_id)

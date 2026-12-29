@@ -56,6 +56,71 @@ export interface AuthSyncResponse extends AuthUserStateResponse {
   first_login_created: boolean;
 }
 
+export interface AppDailyUsageOut {
+  image_used: number;
+  image_limit: number;
+  video_used: number;
+  video_limit: number;
+}
+
+export interface CreditsBalanceResponse {
+  video: WalletOut;
+  image: WalletOut;
+  app_daily_usage: AppDailyUsageOut;
+}
+
+export interface CreditLedgerEntryOut {
+  id: string;
+  wallet_type: "video" | "image";
+  entry_type: "signup_grant" | "daily_reset" | "reserve" | "refund" | "admin_adjustment";
+  amount_delta: number;
+  balance_after: number;
+  job_id: string | null;
+  description: string;
+  created_at: string;
+}
+
+export interface CreditHistoryResponse {
+  items: CreditLedgerEntryOut[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface PricingItemOut {
+  setting_key: string;
+  media_type: "video" | "image";
+  credit_cost: number;
+  spec_json: Record<string, string | number>;
+  is_active: boolean;
+}
+
+export interface PricingListResponse {
+  video: PricingItemOut[];
+  image: PricingItemOut[];
+  daily_allowances: Record<string, number>;
+}
+
+export interface QuoteRequest {
+  media_type: "image" | "video";
+  quality?: "standard" | "high_quality" | "standard_editing";
+  duration_seconds?: 4 | 6 | 8;
+  resolution?: "480p" | "720p";
+}
+
+export interface QuoteResponse {
+  wallet_type: "image" | "video";
+  pricing_key: string;
+  credit_cost: number;
+  current_balance: number;
+  balance_after: number;
+  can_afford: boolean;
+  quota_available: boolean;
+  reason: string | null;
+  daily_used: number;
+  daily_limit: number;
+}
+
 export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
 
@@ -112,4 +177,65 @@ export async function fetchAuthMe(accessToken: string): Promise<AuthUserStateRes
     throw new Error(await parseErrorMessage(res));
   }
   return (await res.json()) as AuthUserStateResponse;
+}
+
+export async function fetchCreditsBalance(accessToken: string): Promise<CreditsBalanceResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/credits/balance`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as CreditsBalanceResponse;
+}
+
+export async function fetchCreditsHistory(
+  accessToken: string,
+  params?: { wallet_type?: "video" | "image"; limit?: number; offset?: number },
+): Promise<CreditHistoryResponse> {
+  const query = new URLSearchParams();
+  if (params?.wallet_type) query.set("wallet_type", params.wallet_type);
+  if (params?.limit) query.set("limit", String(params.limit));
+  if (params?.offset) query.set("offset", String(params.offset));
+  const qs = query.toString();
+
+  const res = await fetch(`${API_BASE_URL}/api/v1/credits/history${qs ? `?${qs}` : ""}`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as CreditHistoryResponse;
+}
+
+export async function fetchCreditsPricing(): Promise<PricingListResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/credits/pricing`);
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as PricingListResponse;
+}
+
+export async function fetchGenerationQuote(
+  accessToken: string,
+  payload: QuoteRequest,
+): Promise<QuoteResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/generations/quote`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as QuoteResponse;
 }

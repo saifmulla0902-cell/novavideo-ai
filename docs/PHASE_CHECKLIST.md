@@ -26,13 +26,21 @@
 - [x] Implement frontend Google OAuth (`@supabase/supabase-js` PKCE), `/login`, `/auth/callback`, logout, protected routes, profile picture display, and synced wallets
 - [x] Add backend unit tests (`tests/test_auth.py`) and live PostgreSQL RLS verification (`tests/test_rls_postgres.py`, `database/verify_rls.sql`)
 - [x] Verify Google Sign-In flow locally (confirmed by user)
-- [ ] Run backend `pytest`, `tests/test_rls_postgres.py` (`RUN_PG_RLS_TEST=1`), and `frontend` `npm run build` locally (`pending`: run locally and share results)
+- [x] Run live PostgreSQL RLS isolation test (`tests/test_rls_postgres.py` passed), `alembic upgrade head`, `npm run build`, and commit `dd92218`
+- [x] Fix UTC datetime normalization in `schemas/common.py` so SQLite `test_returning_login_does_not_reset_wallets` matches UTC format
 
 ## Phase 4: Credit Engine & App-Wide Daily Limit
-- [ ] Pending Phase 3 verification and user approval
+- [x] Implement backend-only pricing (`GET /api/v1/credits/pricing`), quote (`POST /api/v1/generations/quote`), balance (`GET /api/v1/credits/balance`), and history (`GET /api/v1/credits/history`)
+- [x] Implement atomic credit reservation (`SELECT ... FOR UPDATE` + conditional SQL `UPDATE ... WHERE balance >= cost` + `Idempotency-Key`)
+- [x] Implement exact non-duplicated refunds on failed jobs (`refund_failed_job` with `refund:{job_id}` idempotency)
+- [x] Implement individual 24-hour reset anchored to signup time and app-wide daily limits from `system_settings`
+- [x] Wire Dashboard and Credits pages to real balances, live reset countdown, app daily quota, backend quote tester, and credit transaction history
+- [x] Write isolated DB tests (`tests/test_credits.py`) covering double click, parallel low balance, double refund, 24h reset, and app limit reached
+- [x] Run backend `pytest -v` (`14 passed`, `1 skipped` live PG RLS test) and frontend `npm run build` (`3.08s`) locally
+- [x] Start `uvicorn` and verify Dashboard & Credits UI (`balance`, `countdown`, `quote`, `history`) in browser (confirmed by user)
 
 ## Phase 5: Text-to-Image, Moderation, Cloud Storage, History, Downloads
-- [ ] Pending
+- [ ] Waiting for Phase 4 commit before writing Phase 5 files
 
 ## Phase 6: Text-to-Video with Persistent Job Queue
 - [ ] Pending
