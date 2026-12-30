@@ -14,12 +14,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import {
-  DisabledActionButton,
-  EmptyStateCard,
-  PageHeader,
-  SurfaceCard,
-} from "../components/ui";
+import { AddToProjectModal } from "../components/AddToProjectModal";
+import { EmptyStateCard, PageHeader, SurfaceCard } from "../components/ui";
 import { useAuth } from "../context/AuthContext";
 import {
   deleteMediaItem,
@@ -46,6 +42,8 @@ export function MyCreationsPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [reportingItem, setReportingItem] = useState<MediaAssetOut | null>(null);
   const [reportReason, setReportReason] = useState("");
+  const [projectModalItem, setProjectModalItem] = useState<MediaAssetOut | null>(null);
+  const [projectToast, setProjectToast] = useState<{ title: string; projectId: string } | null>(null);
 
   const loadMedia = useCallback(async () => {
     if (!accessToken) return;
@@ -285,7 +283,17 @@ export function MyCreationsPage() {
                       <Download className="h-3.5 w-3.5" />
                       <span>Download</span>
                     </button>
-                    <DisabledActionButton label="Project (Phase 7)" icon={FolderPlus} />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProjectToast(null);
+                        setProjectModalItem(item);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1.5 text-[11px] font-medium text-indigo-300 transition hover:bg-indigo-500/20"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5" />
+                      <span>Add to project</span>
+                    </button>
                     <button
                       type="button"
                       disabled={busyId === item.id}
@@ -442,6 +450,36 @@ export function MyCreationsPage() {
           </div>
         </div>
       )}
+
+      {projectToast && (
+        <div className="fixed bottom-4 right-4 z-40 flex items-center gap-3 rounded-2xl border border-emerald-500/40 bg-zinc-950 px-4 py-3 text-xs text-emerald-200 shadow-2xl">
+          <span>
+            Added clip to <strong className="text-zinc-100">{projectToast.title}</strong>.
+          </span>
+          <Link
+            to={`/app/projects?project=${projectToast.projectId}`}
+            className="font-medium text-indigo-400 underline hover:text-indigo-300"
+          >
+            Open Project
+          </Link>
+          <button
+            type="button"
+            onClick={() => setProjectToast(null)}
+            className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      <AddToProjectModal
+        accessToken={accessToken}
+        mediaItem={projectModalItem}
+        onClose={() => setProjectModalItem(null)}
+        onAdded={(title, projectId) => {
+          setProjectToast({ title, projectId });
+        }}
+      />
     </div>
   );
 }

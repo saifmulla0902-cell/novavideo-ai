@@ -12,7 +12,6 @@ import {
   Video,
 } from "lucide-react";
 import {
-  ComingSoonBadge,
   EmptyStateCard,
   PageHeader,
   SurfaceCard,
@@ -25,12 +24,14 @@ import {
   type CreditsBalanceResponse,
   type MediaAssetOut,
 } from "../lib/api";
+import { fetchProjects, type ProjectOut } from "../lib/projectsApi";
 import { formatBytes, formatCountdown } from "../lib/format";
 
 export function DashboardPage() {
   const { session, userState, syncing, refreshUserState } = useAuth();
   const [balanceData, setBalanceData] = useState<CreditsBalanceResponse | null>(null);
   const [recentMedia, setRecentMedia] = useState<MediaAssetOut[]>([]);
+  const [projectsList, setProjectsList] = useState<ProjectOut[]>([]);
   const [loadingCredits, setLoadingCredits] = useState(false);
   const [creditsError, setCreditsError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -45,12 +46,14 @@ export function DashboardPage() {
     setLoadingCredits(true);
     setCreditsError(null);
     try {
-      const [data, mediaRes] = await Promise.all([
+      const [data, mediaRes, projectsRes] = await Promise.all([
         fetchCreditsBalance(session.access_token),
         fetchMediaList(session.access_token, { limit: 4 }),
+        fetchProjects(session.access_token),
       ]);
       setBalanceData(data);
       setRecentMedia(mediaRes.items);
+      setProjectsList(projectsRes.items);
     } catch (err) {
       setCreditsError(err instanceof Error ? err.message : "Failed to load credit balances.");
     } finally {
@@ -285,29 +288,56 @@ export function DashboardPage() {
               Manage projects
             </Link>
           </div>
-          {defaultProject ? (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
-                <div className="flex items-center gap-3">
-                  <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-indigo-400">
-                    <FolderKanban className="h-4 w-4" />
-                  </span>
-                  <div>
-                    <p className="text-sm font-medium text-zinc-100">{defaultProject.title}</p>
-                    <p className="text-xs text-zinc-400">Default workspace project</p>
+          {projectsList.length > 0 ? (
+            <div className="space-y-2.5">
+              {projectsList.slice(0, 3).map((proj) => (
+                <Link
+                  key={proj.id}
+                  to={`/app/projects?project=${proj.id}`}
+                  className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5 transition hover:border-zinc-700 hover:bg-zinc-900"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-indigo-400">
+                      <FolderKanban className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-zinc-100">{proj.title}</p>
+                      <p className="text-xs text-zinc-400">
+                        {proj.clip_count} {proj.clip_count === 1 ? "clip" : "clips"}
+                        {proj.is_default ? " · Default" : ""}
+                      </p>
+                    </div>
                   </div>
-                </div>
-                <ComingSoonBadge label="Scene Builder Phase 7" />
-              </div>
-              <p className="text-xs text-zinc-500">
-                Creating custom projects, reordering clips, and trimming launch in Phase 7.
-              </p>
+                  <ArrowRight className="h-4 w-4 shrink-0 text-zinc-500" />
+                </Link>
+              ))}
+              {projectsList.length > 3 && (
+                <p className="text-xs text-zinc-500">
+                  +{projectsList.length - 3} more projects in My Projects.
+                </p>
+              )}
             </div>
+          ) : defaultProject ? (
+            <Link
+              to={`/app/projects?project=${defaultProject.id}`}
+              className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 p-4 transition hover:border-zinc-700 hover:bg-zinc-900"
+            >
+              <div className="flex items-center gap-3">
+                <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-indigo-400">
+                  <FolderKanban className="h-4 w-4" />
+                </span>
+                <div>
+                  <p className="text-sm font-medium text-zinc-100">{defaultProject.title}</p>
+                  <p className="text-xs text-zinc-400">Default workspace project</p>
+                </div>
+              </div>
+              <ArrowRight className="h-4 w-4 text-zinc-500" />
+            </Link>
           ) : (
             <EmptyStateCard
               icon={FolderKanban}
-              badge="Phase 7"
-              title="Loading default project"
+              badge="Projects"
+              title="Loading projects"
               description='Your "My First Project" workspace is initialized on first sync.'
             />
           )}

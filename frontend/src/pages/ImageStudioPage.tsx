@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Coins,
   Download,
+  FolderKanban,
   Globe,
   Image,
   RefreshCw,
@@ -34,6 +35,7 @@ import {
   type PromptAnalysisResponse,
   type QuoteResponse,
 } from "../lib/api";
+import { fetchProjects, type ProjectOut } from "../lib/projectsApi";
 import { formatBytes } from "../lib/format";
 
 type ImageMode = "t2i" | "i2i";
@@ -70,17 +72,27 @@ export function ImageStudioPage() {
   const [submitting, setSubmitting] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [projects, setProjects] = useState<ProjectOut[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
 
   const accessToken = session?.access_token;
 
   const loadCapabilitiesAndResume = useCallback(async () => {
     if (!accessToken) return;
     try {
-      const [caps, latestHistory] = await Promise.all([
+      const [caps, latestHistory, projectRes] = await Promise.all([
         fetchImageCapabilities(accessToken),
         fetchGenerationsHistory(accessToken, { media_type: "image", limit: 1 }),
+        fetchProjects(accessToken),
       ]);
       setCapabilities(caps);
+      setProjects(projectRes.items);
+      setSelectedProjectId((prev) => {
+        if (prev && projectRes.items.some((p) => p.id === prev)) return prev;
+        return (
+          projectRes.items.find((p) => p.is_default)?.id ?? projectRes.items[0]?.id ?? ""
+        );
+      });
       if (caps.supported_aspect_ratios.length > 0) {
         setAspectRatio(caps.supported_aspect_ratios[0]);
       }
@@ -173,7 +185,7 @@ export function ImageStudioPage() {
           prompt: prompt.trim(),
           quality,
           aspect_ratio: aspectRatio,
-          project_id: userState?.default_project?.id ?? null,
+          project_id: selectedProjectId || userState?.default_project?.id || null,
         },
         idempotencyKey,
       );
@@ -417,13 +429,41 @@ export function ImageStudioPage() {
                 </div>
               </div>
 
-              <div className="rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-3.5 py-2.5 text-[11px] text-zinc-400">
-                Saving automatically to{" "}
-                <span className="font-medium text-zinc-200">
-                  {userState?.default_project?.title || "My First Project"}
-                </span>{" "}
-                ({capabilities ? `${formatBytes(capabilities.storage_used_bytes)} / ${formatBytes(capabilities.storage_cap_bytes)}` : "—"} used).
-                <span className="block pt-0.5 text-zinc-500">
+              <div className="space-y-2 rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-3 text-[11px] text-zinc-400">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="image-project-select"
+                    className="inline-flex items-center gap-1.5 font-medium text-zinc-200"
+                  >
+                    <FolderKanban className="h-3.5 w-3.5 text-indigo-400" />
+                    <span>Target Project</span>
+                  </label>
+                  <span>
+                    {capabilities
+                      ? `${formatBytes(capabilities.storage_used_bytes)} / ${formatBytes(capabilities.storage_cap_bytes)} used`
+                      : "—"}
+                  </span>
+                </div>
+                <select
+                  id="image-project-select"
+                  value={selectedProjectId}
+                  onChange={(e) => setSelectedProjectId(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
+                >
+                  {projects.length > 0 ? (
+                    projects.map((proj) => (
+                      <option key={proj.id} value={proj.id}>
+                        {proj.title}
+                        {proj.is_default ? " (Default)" : ""}
+                      </option>
+                    ))
+                  ) : (
+                    <option value="">
+                      {userState?.default_project?.title || "My First Project"}
+                    </option>
+                  )}
+                </select>
+                <span className="block text-zinc-500">
                   FLUX.1 schnell natively outputs 1:1 square images and does not accept negative prompts.
                 </span>
               </div>

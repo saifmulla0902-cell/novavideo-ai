@@ -39,6 +39,7 @@ import {
   type QuoteResponse,
   type VideoCapabilitiesResponse,
 } from "../lib/api";
+import { fetchProjects, type ProjectOut } from "../lib/projectsApi";
 import { formatBytes } from "../lib/format";
 
 type VideoMode = "t2v" | "i2v";
@@ -88,15 +89,25 @@ export function VideoStudioPage() {
   const [cancelling, setCancelling] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [projects, setProjects] = useState<ProjectOut[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
 
   const loadCapabilitiesAndResume = useCallback(async () => {
     if (!accessToken) return;
     try {
-      const [caps, latestHistory] = await Promise.all([
+      const [caps, latestHistory, projectRes] = await Promise.all([
         fetchVideoCapabilities(accessToken),
         fetchGenerationsHistory(accessToken, { media_type: "video", limit: 1 }),
+        fetchProjects(accessToken),
       ]);
       setCapabilities(caps);
+      setProjects(projectRes.items);
+      setSelectedProjectId((prev) => {
+        if (prev && projectRes.items.some((p) => p.id === prev)) return prev;
+        return (
+          projectRes.items.find((p) => p.is_default)?.id ?? projectRes.items[0]?.id ?? ""
+        );
+      });
       if (caps.supported_durations.length > 0) {
         setDurationSeconds(caps.supported_durations[0]);
       }
@@ -199,7 +210,7 @@ export function VideoStudioPage() {
           duration_seconds: durationSeconds,
           resolution,
           aspect_ratio: aspectRatio,
-          project_id: userState?.default_project?.id ?? null,
+          project_id: selectedProjectId || userState?.default_project?.id || null,
         },
         idempotencyKey,
       );
@@ -519,17 +530,33 @@ export function VideoStudioPage() {
                 </span>
               </p>
 
-              <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5 text-xs text-zinc-400">
-                <span className="inline-flex items-center gap-2">
-                  <FolderKanban className="h-3.5 w-3.5 text-zinc-500" />
-                  <span>
-                    Project:{" "}
-                    <strong className="font-medium text-zinc-200">
+              <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-xs text-zinc-400">
+                <label
+                  htmlFor="video-project-select"
+                  className="inline-flex items-center gap-2 font-medium text-zinc-200"
+                >
+                  <FolderKanban className="h-3.5 w-3.5 text-indigo-400" />
+                  <span>Target Project</span>
+                </label>
+                <select
+                  id="video-project-select"
+                  value={selectedProjectId}
+                  onChange={(e) => setSelectedProjectId(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
+                >
+                  {projects.length > 0 ? (
+                    projects.map((proj) => (
+                      <option key={proj.id} value={proj.id}>
+                        {proj.title}
+                        {proj.is_default ? " (Default)" : ""}
+                      </option>
+                    ))
+                  ) : (
+                    <option value="">
                       {userState?.default_project?.title || "My First Project"}
-                    </strong>
-                  </span>
-                </span>
-                <span className="text-[11px] text-zinc-500">Default</span>
+                    </option>
+                  )}
+                </select>
               </div>
 
               {/* Credit Cost Preview */}
