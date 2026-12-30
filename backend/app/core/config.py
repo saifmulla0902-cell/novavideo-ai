@@ -39,6 +39,7 @@ class Settings(BaseSettings):
 
     HF_TOKEN: str | None = None
     HF_VIDEO_SPACE: str | None = None
+    HF_VIDEO_TIMEOUT_SECONDS: int = 300
 
     @property
     def cors_origins(self) -> list[str]:

@@ -14,9 +14,11 @@ from app.providers.base import (
     inspect_image_bytes,
 )
 from app.providers.cloudflare import CloudflareImageProvider
+from app.providers.huggingface import HuggingFaceWanVideoProvider
 
 __all__ = [
     "CloudflareImageProvider",
+    "HuggingFaceWanVideoProvider",
     "ImageCapabilities",
     "ImageGenerationInput",
     "ImageGenerationOutput",

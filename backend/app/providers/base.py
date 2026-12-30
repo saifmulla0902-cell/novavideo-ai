@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -57,6 +58,9 @@ class VideoCapabilities:
     supported_resolutions: tuple[str, ...]
     supported_aspect_ratios: tuple[str, ...]
     supports_image_to_video: bool
+    supports_negative_prompt: bool = True
+    max_prompt_length: int = 1500
+    estimated_gpu_seconds: int = 40
 
 
 @dataclass(frozen=True)
@@ -122,7 +126,12 @@ class VideoProvider(ABC):
     def capabilities(self) -> VideoCapabilities: ...
 
     @abstractmethod
-    def generate_video(self, request: VideoGenerationInput) -> VideoGenerationOutput: ...
+    def generate_video(
+        self,
+        request: VideoGenerationInput,
+        *,
+        on_status: Callable[[str], None] | None = None,
+    ) -> VideoGenerationOutput: ...
 
 
 def inspect_image_bytes(data: bytes) -> tuple[str, str, int, int]:

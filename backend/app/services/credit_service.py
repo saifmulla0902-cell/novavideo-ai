@@ -579,15 +579,17 @@ def refund_failed_job(
     job_id: uuid.UUID,
     user_id: uuid.UUID | None = None,
     error_message: str = "Generation job failed",
+    target_status: str = "failed",
     now: datetime | None = None,
 ) -> tuple[GenerationJob, int, bool]:
     """
-    Mark a job failed and atomically refund exact reserved credits once and never twice.
+    Mark a job failed/cancelled and atomically refund exact reserved credits once and never twice.
     Protected by row locks + `GenerationJob.refunded` + unique `refund:{job_id}` ledger key.
 
     Returns (job, current_balance, refund_applied).
     """
     current_time = _to_utc(now) if now else datetime.now(timezone.utc)
+    final_status = "cancelled" if target_status == "cancelled" else "failed"
 
     with _dialect_write_guard(db):
         job = db.scalar(
@@ -623,11 +625,11 @@ def refund_failed_job(
         if job.refunded or existing_refund is not None:
             if not job.refunded:
                 job.refunded = True
-                job.status = "failed"
+                job.status = final_status
                 db.commit()
             return job, wallet.balance, False
 
-        job.status = "failed"
+        job.status = final_status
         job.refunded = True
         job.error_message = error_message
         job.completed_at = current_time

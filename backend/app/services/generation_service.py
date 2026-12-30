@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import logging
+import threading
 import time
 import uuid
 
@@ -8,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
-from app.db.models import GenerationJob, MediaAsset, Profile, Project, SystemSetting
+from app.db.models import CreditWallet, GenerationJob, MediaAsset, Profile, Project, SystemSetting
 from app.db.session import _get_session_factory
 from app.providers.base import (
     ImageGenerationInput,
@@ -16,8 +17,11 @@ from app.providers.base import (
     ProviderError,
     ProviderNotConfiguredError,
     ProviderQuotaError,
+    VideoGenerationInput,
+    VideoProvider,
 )
 from app.providers.cloudflare import CloudflareImageProvider
+from app.providers.huggingface import HuggingFaceWanVideoProvider
 from app.schemas.credits import QuoteRequest
 from app.schemas.generations import (
     GenerationCreateResponse,
@@ -30,17 +34,24 @@ from app.schemas.generations import (
     MediaDeleteResponse,
     MediaDownloadResponse,
     MediaListResponse,
+    VideoCapabilitiesResponse,
+    VideoGenerationRequest,
 )
 from app.services.credit_service import (
     IMAGE_JOB_TYPES,
     QUOTA_EXCEEDED_MESSAGE,
     VIDEO_JOB_TYPES,
+    get_credit_balances,
     quote_generation,
     refund_failed_job,
     reserve_generation_credits,
 )
 from app.services.moderation_service import enforce_prompt_safety
-from app.services.prompt_service import clean_prompt_text, normalize_prompt
+from app.services.prompt_service import (
+    NormalizedPromptResult,
+    clean_prompt_text,
+    normalize_prompt,
+)
 from app.services.storage_service import (
     StorageCapExceededError,
     StorageError,
@@ -52,7 +63,12 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PER_USER_STORAGE_CAP_BYTES = 52_428_800  # 50 MB
 IMAGE_JOB_TIMEOUT_SECONDS = 180
+VIDEO_JOB_TIMEOUT_SECONDS = 360
+VIDEO_QUEUE_WAIT_SECONDS = 300
 IN_FLIGHT_STATUSES = ("preparing_prompt", "waiting_in_queue", "generating", "saving")
+
+# Guarantees at most ONE active video provider call to Hugging Face ZeroGPU at a time.
+_VIDEO_PROVIDER_LOCK = threading.Lock()
 
 STATUS_LABELS: dict[str, str] = {
     "preparing_prompt": "Preparing prompt",
@@ -66,6 +82,14 @@ STATUS_LABELS: dict[str, str] = {
 
 
 def get_image_provider(settings: Settings = Depends(get_settings)) -> ImageProvider:
+    return CloudflareImageProvider(settings)
+
+
+def get_video_provider(settings: Settings = Depends(get_settings)) -> VideoProvider:
+    return HuggingFaceWanVideoProvider(settings)
+
+
+def get_prompt_assistant(settings: Settings = Depends(get_settings)) -> ImageProvider:
     return CloudflareImageProvider(settings)
 
 
@@ -120,6 +144,41 @@ def get_image_capabilities(
         supported_qualities=list(caps.supported_qualities),
         supports_negative_prompt=caps.supports_negative_prompt,
         max_prompt_length=caps.max_prompt_length,
+        storage_used_bytes=used_bytes,
+        storage_cap_bytes=cap_bytes,
+    )
+
+
+def get_video_capabilities(
+    db: Session,
+    user_id: uuid.UUID,
+    video_provider: VideoProvider,
+) -> VideoCapabilitiesResponse:
+    caps = video_provider.capabilities()
+    configured = video_provider.is_configured()
+    profile = db.scalar(select(Profile).where(Profile.id == user_id))
+    used_bytes = int(profile.storage_used_bytes if profile else 0)
+    cap_bytes = get_per_user_storage_cap_bytes(db)
+    balances = get_credit_balances(db, user_id)
+
+    return VideoCapabilitiesResponse(
+        provider_name=caps.provider_name,
+        model_id=caps.model_id,
+        is_configured=configured,
+        provider_message=(
+            f"Hugging Face ZeroGPU Space ({caps.model_id}) is ready."
+            if configured
+            else "AI generation provider is not configured yet."
+        ),
+        supported_durations=list(caps.supported_durations),
+        supported_resolutions=list(caps.supported_resolutions),
+        supported_aspect_ratios=list(caps.supported_aspect_ratios),
+        supports_image_to_video=caps.supports_image_to_video,
+        supports_negative_prompt=caps.supports_negative_prompt,
+        max_prompt_length=caps.max_prompt_length,
+        estimated_gpu_seconds=caps.estimated_gpu_seconds,
+        daily_video_used=balances.app_daily_usage.video_used,
+        daily_video_limit=balances.app_daily_usage.video_limit,
         storage_used_bytes=used_bytes,
         storage_cap_bytes=cap_bytes,
     )
@@ -251,6 +310,7 @@ def _serialize_jobs(
                 status_label=STATUS_LABELS.get(job.status, job.status.replace("_", " ").title()),
                 original_prompt=job.original_prompt,
                 normalized_prompt=job.normalized_prompt,
+                negative_prompt=job.negative_prompt,
                 detected_language=job.detected_language,
                 provider_name=job.provider_name,
                 model_name=job.model_name,
@@ -267,6 +327,105 @@ def _serialize_jobs(
             )
         )
     return result
+
+
+def _replay_existing_job(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    scoped_key: str,
+    wallet_type: str,
+    storage_service: StorageService,
+) -> GenerationCreateResponse | None:
+    existing_job = db.scalar(
+        select(GenerationJob).where(GenerationJob.idempotency_key == scoped_key)
+    )
+    if existing_job is None:
+        return None
+    wallet = db.scalar(
+        select(CreditWallet).where(
+            CreditWallet.user_id == user_id,
+            CreditWallet.wallet_type == wallet_type,
+        )
+    )
+    serialized = _serialize_jobs(db, [existing_job], storage_service)[0]
+    return GenerationCreateResponse(
+        job=serialized,
+        remaining_balance=int(wallet.balance if wallet else 0),
+        replayed=True,
+    )
+
+
+def _preflight_and_moderate(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    quote_req: QuoteRequest,
+    raw_prompt: str,
+    negative_prompt: str | None,
+    project_id: uuid.UUID | None,
+    prompt_assistant: ImageProvider | None,
+) -> tuple[Project, NormalizedPromptResult]:
+    original_prompt = clean_prompt_text(raw_prompt)
+
+    quote = quote_generation(db, user_id, quote_req)
+    if not quote.quota_available:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=QUOTA_EXCEEDED_MESSAGE,
+        )
+    if not quote.can_afford:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=quote.reason or "Insufficient credits",
+        )
+
+    profile = db.scalar(select(Profile).where(Profile.id == user_id))
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User profile not found. Call POST /api/v1/auth/sync first.",
+        )
+    storage_cap_bytes = get_per_user_storage_cap_bytes(db)
+    if profile.storage_used_bytes >= storage_cap_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Free storage cap (50 MB) reached. Delete old media in My Creations before generating more.",
+        )
+
+    target_project = _resolve_target_project(db, user_id, project_id)
+
+    text_client = prompt_assistant if (prompt_assistant and hasattr(prompt_assistant, "run_text_chat")) else None
+    mod_client = prompt_assistant if (prompt_assistant and hasattr(prompt_assistant, "run_moderation_check")) else None
+    try:
+        normalized_res = normalize_prompt(original_prompt, ai_client=text_client)  # type: ignore[arg-type]
+        enforce_prompt_safety(
+            original_prompt=normalized_res.original_prompt,
+            normalized_prompt=normalized_res.normalized_prompt,
+            ai_client=mod_client,  # type: ignore[arg-type]
+        )
+        if negative_prompt and negative_prompt.strip():
+            enforce_prompt_safety(
+                original_prompt=negative_prompt.strip(),
+                ai_client=mod_client,  # type: ignore[arg-type]
+            )
+    except ProviderQuotaError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
+    except ProviderNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except ProviderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    return target_project, normalized_res
 
 
 def submit_image_generation(
@@ -318,87 +477,26 @@ def submit_image_generation(
             ),
         )
 
-    original_prompt = clean_prompt_text(payload.prompt)
-
-    # Fast idempotency replay before hitting provider text/moderation endpoints
-    scoped_key = f"{user_id}:{cleaned_key}"
-    existing_job = db.scalar(
-        select(GenerationJob).where(GenerationJob.idempotency_key == scoped_key)
+    replay = _replay_existing_job(
+        db,
+        user_id=user_id,
+        scoped_key=f"{user_id}:{cleaned_key}",
+        wallet_type="image",
+        storage_service=storage_service,
     )
-    if existing_job is not None:
-        from app.db.models import CreditWallet
+    if replay is not None:
+        return replay, False
 
-        wallet = db.scalar(
-            select(CreditWallet).where(
-                CreditWallet.user_id == user_id,
-                CreditWallet.wallet_type == "image",
-            )
-        )
-        serialized = _serialize_jobs(db, [existing_job], storage_service)[0]
-        return (
-            GenerationCreateResponse(
-                job=serialized,
-                remaining_balance=int(wallet.balance if wallet else 0),
-                replayed=True,
-            ),
-            False,
-        )
-
-    # Check app-wide daily quota and wallet balance before spending LLM Neurons
     quote_req = QuoteRequest(media_type="image", quality=payload.quality)
-    quote = quote_generation(db, user_id, quote_req)
-    if not quote.quota_available:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=QUOTA_EXCEEDED_MESSAGE,
-        )
-    if not quote.can_afford:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=quote.reason or "Insufficient credits",
-        )
-
-    # Check per-user private storage cap before generating
-    profile = db.scalar(select(Profile).where(Profile.id == user_id))
-    if profile is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User profile not found. Call POST /api/v1/auth/sync first.",
-        )
-    storage_cap_bytes = get_per_user_storage_cap_bytes(db)
-    if profile.storage_used_bytes >= storage_cap_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Free storage cap (50 MB) reached. Delete old media in My Creations before generating more.",
-        )
-
-    target_project = _resolve_target_project(db, user_id, payload.project_id)
-
-    # Language detection, normalization, and content safety checks (no credits deducted on rejection)
-    text_client = image_provider if hasattr(image_provider, "run_text_chat") else None
-    mod_client = image_provider if hasattr(image_provider, "run_moderation_check") else None
-    try:
-        normalized_res = normalize_prompt(original_prompt, ai_client=text_client)  # type: ignore[arg-type]
-        enforce_prompt_safety(
-            original_prompt=normalized_res.original_prompt,
-            normalized_prompt=normalized_res.normalized_prompt,
-            ai_client=mod_client,  # type: ignore[arg-type]
-        )
-    except ProviderQuotaError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=str(exc),
-        ) from exc
-    except ProviderNotConfiguredError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
-    except ProviderError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
+    target_project, normalized_res = _preflight_and_moderate(
+        db,
+        user_id=user_id,
+        quote_req=quote_req,
+        raw_prompt=payload.prompt,
+        negative_prompt=None,
+        project_id=payload.project_id,
+        prompt_assistant=image_provider,
+    )
 
     job, remaining_balance, replayed = reserve_generation_credits(
         db,
@@ -452,6 +550,253 @@ def submit_image_generation(
     )
 
 
+def submit_video_generation(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    payload: VideoGenerationRequest,
+    idempotency_key: str,
+    video_provider: VideoProvider,
+    storage_service: StorageService,
+    prompt_assistant: ImageProvider | None = None,
+) -> tuple[GenerationCreateResponse, bool]:
+    """
+    Validate requested video settings against live Space capabilities, run safety moderation &
+    multilingual normalization, atomically reserve credits + app daily limit, and queue the job.
+    """
+    if not video_provider.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI generation provider is not configured yet.",
+        )
+    if not storage_service.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Private cloud storage is not configured yet.",
+        )
+
+    cleaned_key = idempotency_key.strip()
+    if not cleaned_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Idempotency-Key header is required.",
+        )
+
+    caps = video_provider.capabilities()
+    if payload.duration_seconds not in caps.supported_durations:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Connected model ({caps.model_id}) supports durations "
+                f"{', '.join(str(d) + 's' for d in caps.supported_durations)} only."
+            ),
+        )
+    if payload.resolution not in caps.supported_resolutions:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Connected model ({caps.model_id}) supports resolutions "
+                f"{', '.join(caps.supported_resolutions)} only."
+            ),
+        )
+    if payload.aspect_ratio not in caps.supported_aspect_ratios:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Connected model ({caps.model_id}) supports aspect ratios "
+                f"{', '.join(caps.supported_aspect_ratios)} only."
+            ),
+        )
+
+    replay = _replay_existing_job(
+        db,
+        user_id=user_id,
+        scoped_key=f"{user_id}:{cleaned_key}",
+        wallet_type="video",
+        storage_service=storage_service,
+    )
+    if replay is not None:
+        return replay, False
+
+    quote_req = QuoteRequest(
+        media_type="video",
+        duration_seconds=payload.duration_seconds,  # type: ignore[arg-type]
+        resolution=payload.resolution,  # type: ignore[arg-type]
+    )
+    clean_neg = payload.negative_prompt.strip() if payload.negative_prompt else None
+    target_project, normalized_res = _preflight_and_moderate(
+        db,
+        user_id=user_id,
+        quote_req=quote_req,
+        raw_prompt=payload.prompt,
+        negative_prompt=clean_neg,
+        project_id=payload.project_id,
+        prompt_assistant=prompt_assistant,
+    )
+
+    job, remaining_balance, replayed = reserve_generation_credits(
+        db,
+        user_id=user_id,
+        quote_req=quote_req,
+        original_prompt=normalized_res.original_prompt,
+        idempotency_key=cleaned_key,
+        project_id=target_project.id,
+        job_type_override="text_to_video",
+    )
+
+    if not replayed:
+        try:
+            job.normalized_prompt = normalized_res.normalized_prompt
+            job.negative_prompt = clean_neg
+            job.detected_language = normalized_res.detected_language
+            job.provider_name = caps.provider_name
+            job.model_name = caps.model_id
+            job.status = "waiting_in_queue"
+            job.settings_json = {
+                **(job.settings_json or {}),
+                "duration_seconds": payload.duration_seconds,
+                "resolution": payload.resolution,
+                "aspect_ratio": payload.aspect_ratio,
+                "space_id": caps.model_id,
+            }
+            job.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(job)
+        except Exception as exc:
+            db.rollback()
+            refund_failed_job(
+                db,
+                job_id=job.id,
+                user_id=user_id,
+                error_message="Failed to enqueue video generation job. Credits refunded.",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Could not enqueue video job. Reserved credits were refunded.",
+            ) from exc
+
+    serialized = _serialize_jobs(db, [job], storage_service)[0]
+    return (
+        GenerationCreateResponse(
+            job=serialized,
+            remaining_balance=remaining_balance,
+            replayed=replayed,
+        ),
+        not replayed,
+    )
+
+
+def _persist_generated_asset(
+    db: Session,
+    *,
+    job: GenerationJob,
+    media_type: str,
+    raw_bytes: bytes,
+    mime_type: str,
+    object_path: str,
+    width: int | None,
+    height: int | None,
+    duration_seconds: float | None,
+    aspect_ratio: str,
+    provider_name: str,
+    model_name: str,
+    start_monotonic: float,
+    storage_service: StorageService,
+) -> str:
+    profile = db.scalar(
+        select(Profile)
+        .where(Profile.id == job.user_id)
+        .with_for_update()
+    )
+    if profile is None:
+        raise StorageError("User profile disappeared while saving generated media.")
+
+    storage_cap_bytes = get_per_user_storage_cap_bytes(db)
+    file_size = len(raw_bytes)
+    if profile.storage_used_bytes + file_size > storage_cap_bytes:
+        raise StorageCapExceededError(
+            "Free storage cap (50 MB) reached. Delete old media in My Creations before generating more."
+        )
+
+    uploaded_path = storage_service.upload_bytes(object_path, raw_bytes, mime_type)
+
+    completed_now = datetime.now(timezone.utc)
+    elapsed_ms = max(1, int((time.monotonic() - start_monotonic) * 1000))
+    settings_dict = job.settings_json or {}
+
+    asset = MediaAsset(
+        user_id=job.user_id,
+        job_id=job.id,
+        project_id=job.project_id,
+        media_type=media_type,
+        storage_bucket=storage_service.bucket_name,
+        storage_path=uploaded_path,
+        mime_type=mime_type,
+        file_size_bytes=file_size,
+        width=width,
+        height=height,
+        duration_seconds=duration_seconds,
+        aspect_ratio=aspect_ratio,
+        prompt_snapshot=job.original_prompt,
+        settings_snapshot={
+            **settings_dict,
+            "normalized_prompt": job.normalized_prompt,
+            "detected_language": job.detected_language,
+            "provider_name": provider_name,
+            "model_name": model_name,
+        },
+        is_reported=False,
+        created_at=completed_now,
+        updated_at=completed_now,
+    )
+    db.add(asset)
+
+    profile.storage_used_bytes = int(profile.storage_used_bytes) + file_size
+    profile.updated_at = completed_now
+
+    job.status = "completed"
+    job.completed_at = completed_now
+    job.duration_ms = elapsed_ms
+    job.updated_at = completed_now
+    db.commit()
+    return uploaded_path
+
+
+def _handle_worker_exception(
+    db: Session,
+    *,
+    job_id: uuid.UUID,
+    exc: Exception,
+    uploaded_path: str | None,
+    start_monotonic: float,
+    storage_service: StorageService,
+) -> None:
+    db.rollback()
+    if uploaded_path is not None:
+        try:
+            storage_service.delete_object(uploaded_path)
+        except StorageError as cleanup_exc:
+            logger.warning("Orphan object cleanup failed for %s: %s", uploaded_path, cleanup_exc)
+
+    if isinstance(exc, ProviderQuotaError):
+        error_msg = QUOTA_EXCEEDED_MESSAGE
+    elif isinstance(exc, (ProviderNotConfiguredError, ProviderError, StorageError)):
+        error_msg = str(exc)
+    else:
+        logger.exception("Unexpected error processing generation job %s", job_id)
+        error_msg = "Unexpected server error during generation. Reserved credits refunded."
+
+    elapsed_ms = max(0, int((time.monotonic() - start_monotonic) * 1000))
+    failed_job, _, _ = refund_failed_job(
+        db,
+        job_id=job_id,
+        error_message=error_msg,
+    )
+    if failed_job.duration_ms is None:
+        failed_job.duration_ms = elapsed_ms
+        db.commit()
+
+
 def process_image_generation_job(
     job_id: uuid.UUID,
     *,
@@ -459,10 +804,7 @@ def process_image_generation_job(
     image_provider: ImageProvider,
     storage_service: StorageService,
 ) -> None:
-    """
-    Execute a queued Text-to-Image job inside FastAPI's background worker, updating
-    genuine database statuses and saving private cloud media or refunding once on failure.
-    """
+    """Execute a queued Text-to-Image job with exact refund on any error."""
     start_monotonic = time.monotonic()
     uploaded_path: str | None = None
 
@@ -498,124 +840,171 @@ def process_image_generation_job(
             job.updated_at = datetime.now(timezone.utc)
             db.commit()
 
-            profile = db.scalar(
-                select(Profile)
-                .where(Profile.id == job.user_id)
-                .with_for_update()
-            )
-            if profile is None:
-                raise StorageError("User profile disappeared while saving generated media.")
-
-            storage_cap_bytes = get_per_user_storage_cap_bytes(db)
-            file_size = len(output.image_bytes)
-            if profile.storage_used_bytes + file_size > storage_cap_bytes:
-                raise StorageCapExceededError(
-                    "Free storage cap (50 MB) reached. Delete old media in My Creations before generating more."
-                )
-
-            object_path = f"users/{job.user_id}/images/{job.id}.{output.file_extension}"
-            uploaded_path = storage_service.upload_bytes(
-                object_path,
-                output.image_bytes,
-                output.mime_type,
-            )
-
-            completed_now = datetime.now(timezone.utc)
-            elapsed_ms = max(1, int((time.monotonic() - start_monotonic) * 1000))
-
-            asset = MediaAsset(
-                user_id=job.user_id,
-                job_id=job.id,
-                project_id=job.project_id,
+            uploaded_path = _persist_generated_asset(
+                db,
+                job=job,
                 media_type="image",
-                storage_bucket=storage_service.bucket_name,
-                storage_path=uploaded_path,
+                raw_bytes=output.image_bytes,
                 mime_type=output.mime_type,
-                file_size_bytes=file_size,
+                object_path=f"users/{job.user_id}/images/{job.id}.{output.file_extension}",
                 width=output.width,
                 height=output.height,
                 duration_seconds=None,
                 aspect_ratio=output.aspect_ratio,
-                prompt_snapshot=job.original_prompt,
-                settings_snapshot={
-                    **settings_dict,
-                    "normalized_prompt": job.normalized_prompt,
-                    "detected_language": job.detected_language,
-                    "provider_name": output.provider_name,
-                    "model_name": output.model_name,
-                },
-                is_reported=False,
-                created_at=completed_now,
-                updated_at=completed_now,
+                provider_name=output.provider_name,
+                model_name=output.model_name,
+                start_monotonic=start_monotonic,
+                storage_service=storage_service,
             )
-            db.add(asset)
-
-            profile.storage_used_bytes = int(profile.storage_used_bytes) + file_size
-            profile.updated_at = completed_now
-
-            job.status = "completed"
-            job.completed_at = completed_now
-            job.duration_ms = elapsed_ms
-            job.updated_at = completed_now
-            db.commit()
-
         except Exception as exc:
-            db.rollback()
-            if uploaded_path is not None:
-                try:
-                    storage_service.delete_object(uploaded_path)
-                except StorageError as cleanup_exc:
-                    logger.warning("Orphan object cleanup failed for %s: %s", uploaded_path, cleanup_exc)
-
-            if isinstance(exc, ProviderQuotaError):
-                error_msg = QUOTA_EXCEEDED_MESSAGE
-            elif isinstance(exc, (ProviderNotConfiguredError, ProviderError, StorageError)):
-                error_msg = str(exc)
-            else:
-                logger.exception("Unexpected error processing image generation job %s", job_id)
-                error_msg = "Unexpected server error during image generation. Reserved credits refunded."
-
-            elapsed_ms = max(0, int((time.monotonic() - start_monotonic) * 1000))
-            failed_job, _, _ = refund_failed_job(
+            _handle_worker_exception(
                 db,
                 job_id=job_id,
-                error_message=error_msg,
+                exc=exc,
+                uploaded_path=uploaded_path,
+                start_monotonic=start_monotonic,
+                storage_service=storage_service,
             )
-            if failed_job.duration_ms is None:
-                failed_job.duration_ms = elapsed_ms
+
+
+def process_video_generation_job(
+    job_id: uuid.UUID,
+    *,
+    session_factory: sessionmaker[Session],
+    video_provider: VideoProvider,
+    storage_service: StorageService,
+) -> None:
+    """
+    Execute a queued Text-to-Video job strictly one provider job at a time via
+    _VIDEO_PROVIDER_LOCK, persisting MP4 to private storage or refunding once on failure.
+    """
+    start_monotonic = time.monotonic()
+    uploaded_path: str | None = None
+    lock_acquired = _VIDEO_PROVIDER_LOCK.acquire(timeout=VIDEO_QUEUE_WAIT_SECONDS)
+
+    try:
+        with session_factory() as db:
+            try:
+                job = db.scalar(select(GenerationJob).where(GenerationJob.id == job_id))
+                if job is None or job.status not in IN_FLIGHT_STATUSES:
+                    return
+
+                if not lock_acquired:
+                    raise ProviderExecutionError(
+                        "Video queue timed out waiting for previous job to finish. Credits refunded."
+                    )
+
+                now = datetime.now(timezone.utc)
+                job.status = "waiting_in_queue"
+                job.started_at = job.started_at or now
+                job.updated_at = now
                 db.commit()
+
+                settings_dict = job.settings_json or {}
+                duration_seconds = int(settings_dict.get("duration_seconds") or 4)
+                resolution = str(settings_dict.get("resolution") or "480p")
+                aspect_ratio = str(settings_dict.get("aspect_ratio") or "16:9")
+
+                def _on_status(new_status: str) -> None:
+                    if new_status not in ("waiting_in_queue", "generating"):
+                        return
+                    with session_factory() as status_db:
+                        target = status_db.scalar(
+                            select(GenerationJob).where(GenerationJob.id == job_id)
+                        )
+                        if target and target.status in ("preparing_prompt", "waiting_in_queue"):
+                            target.status = new_status
+                            target.updated_at = datetime.now(timezone.utc)
+                            status_db.commit()
+
+                # Mark generating once Space dispatch begins unless provider overrides status transitions
+                job.status = "generating"
+                job.updated_at = datetime.now(timezone.utc)
+                db.commit()
+
+                output = video_provider.generate_video(
+                    VideoGenerationInput(
+                        original_prompt=job.original_prompt,
+                        normalized_prompt=job.normalized_prompt or job.original_prompt,
+                        negative_prompt=job.negative_prompt,
+                        duration_seconds=duration_seconds,
+                        resolution=resolution,
+                        aspect_ratio=aspect_ratio,
+                    ),
+                    on_status=_on_status,
+                )
+
+                job.status = "saving"
+                job.updated_at = datetime.now(timezone.utc)
+                db.commit()
+
+                uploaded_path = _persist_generated_asset(
+                    db,
+                    job=job,
+                    media_type="video",
+                    raw_bytes=output.video_bytes,
+                    mime_type=output.mime_type,
+                    object_path=f"users/{job.user_id}/videos/{job.id}.{output.file_extension}",
+                    width=output.width,
+                    height=output.height,
+                    duration_seconds=output.duration_seconds,
+                    aspect_ratio=output.aspect_ratio,
+                    provider_name=output.provider_name,
+                    model_name=output.model_name,
+                    start_monotonic=start_monotonic,
+                    storage_service=storage_service,
+                )
+            except Exception as exc:
+                _handle_worker_exception(
+                    db,
+                    job_id=job_id,
+                    exc=exc,
+                    uploaded_path=uploaded_path,
+                    start_monotonic=start_monotonic,
+                    storage_service=storage_service,
+                )
+    finally:
+        if lock_acquired:
+            _VIDEO_PROVIDER_LOCK.release()
 
 
 def fail_stale_jobs(
     db: Session,
     *,
     user_id: uuid.UUID | None = None,
-    timeout_seconds: int = IMAGE_JOB_TIMEOUT_SECONDS,
+    timeout_seconds: int | None = None,
     now: datetime | None = None,
 ) -> int:
-    """Timeout stuck in-flight jobs, mark failed, and issue a single exact refund."""
+    """Timeout stuck in-flight jobs per media type, mark failed, and refund once."""
     current_time = _to_utc(now) if now else datetime.now(timezone.utc)
-    cutoff = current_time - timedelta(seconds=timeout_seconds)
 
-    filters = [
-        GenerationJob.status.in_(IN_FLIGHT_STATUSES),
-        GenerationJob.updated_at < cutoff,
-    ]
+    filters = [GenerationJob.status.in_(IN_FLIGHT_STATUSES)]
     if user_id is not None:
         filters.append(GenerationJob.user_id == user_id)
 
-    stale_ids = list(db.scalars(select(GenerationJob.id).where(*filters)))
+    in_flight = list(db.scalars(select(GenerationJob).where(*filters)))
     refunded_count = 0
-    for stale_id in stale_ids:
-        _, _, applied = refund_failed_job(
-            db,
-            job_id=stale_id,
-            user_id=user_id,
-            error_message="Generation job timed out on worker. Reserved credits were refunded.",
-            now=current_time,
+    for job in in_flight:
+        limit_secs = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else (
+                VIDEO_JOB_TIMEOUT_SECONDS
+                if job.job_type in VIDEO_JOB_TYPES
+                else IMAGE_JOB_TIMEOUT_SECONDS
+            )
         )
-        if applied:
-            refunded_count += 1
+        cutoff = current_time - timedelta(seconds=limit_secs)
+        if _to_utc(job.updated_at) < cutoff:
+            _, _, applied = refund_failed_job(
+                db,
+                job_id=job.id,
+                user_id=user_id,
+                error_message="Generation job timed out on worker. Reserved credits were refunded.",
+                now=current_time,
+            )
+            if applied:
+                refunded_count += 1
     return refunded_count
 
 
@@ -638,6 +1027,48 @@ def recover_interrupted_jobs(db: Session, now: datetime | None = None) -> int:
         if applied:
             recovered += 1
     return recovered
+
+
+def cancel_generation_job(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    job_id: uuid.UUID,
+    storage_service: StorageService,
+) -> GenerationStatusResponse:
+    """Cancel a queued job owned by user before saving/completion and refund once."""
+    job = db.scalar(
+        select(GenerationJob).where(
+            GenerationJob.id == job_id,
+            GenerationJob.user_id == user_id,
+        )
+    )
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Generation job not found.",
+        )
+
+    if job.status in ("completed", "failed", "cancelled"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Generation job is already finished and cannot be cancelled.",
+        )
+    if job.status in ("generating", "saving"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Job is currently running on the AI provider and cannot be cancelled mid-flight.",
+        )
+
+    cancelled_job, _, _ = refund_failed_job(
+        db,
+        job_id=job.id,
+        user_id=user_id,
+        error_message="Cancelled by user while waiting in queue. Credits refunded.",
+        target_status="cancelled",
+    )
+    serialized = _serialize_jobs(db, [cancelled_job], storage_service)[0]
+    return GenerationStatusResponse(job=serialized)
 
 
 def list_generation_jobs(
@@ -782,7 +1213,8 @@ def get_media_download(
             detail="Media asset not found.",
         )
 
-    ext = asset.storage_path.rsplit(".", 1)[-1] if "." in asset.storage_path else "png"
+    default_ext = "mp4" if asset.media_type == "video" else "png"
+    ext = asset.storage_path.rsplit(".", 1)[-1] if "." in asset.storage_path else default_ext
     filename = f"novavideo-{str(asset.id)[:8]}.{ext}"
     try:
         signed_url, expires_at = storage_service.create_signed_url(

@@ -19,12 +19,39 @@ class ImageCapabilitiesResponse(BaseModel):
     storage_cap_bytes: int
 
 
+class VideoCapabilitiesResponse(BaseModel):
+    provider_name: str
+    model_id: str
+    is_configured: bool
+    provider_message: str
+    supported_durations: list[int]
+    supported_resolutions: list[str]
+    supported_aspect_ratios: list[str]
+    supports_image_to_video: bool
+    supports_negative_prompt: bool
+    max_prompt_length: int
+    estimated_gpu_seconds: int
+    daily_video_used: int
+    daily_video_limit: int
+    storage_used_bytes: int
+    storage_cap_bytes: int
+
+
 class ImageGenerationRequest(BaseModel):
     prompt: str = Field(min_length=3, max_length=1500)
     quality: Literal["standard", "high_quality"] = "standard"
     aspect_ratio: str = "1:1"
     project_id: uuid.UUID | None = None
     seed: int | None = Field(default=None, ge=0, le=2147483647)
+
+
+class VideoGenerationRequest(BaseModel):
+    prompt: str = Field(min_length=3, max_length=1500)
+    negative_prompt: str | None = Field(default=None, max_length=1000)
+    duration_seconds: int = 4
+    resolution: str = "480p"
+    aspect_ratio: str = "16:9"
+    project_id: uuid.UUID | None = None
 
 
 class MediaAssetOut(BaseModel):
@@ -61,6 +88,7 @@ class GenerationJobOut(BaseModel):
     status_label: str
     original_prompt: str
     normalized_prompt: str | None
+    negative_prompt: str | None = None
     detected_language: str | None
     provider_name: str | None
     model_name: str | None

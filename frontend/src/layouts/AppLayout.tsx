@@ -32,7 +32,7 @@ interface NavItem {
 
 const SIDEBAR_ITEMS: NavItem[] = [
   { label: "Dashboard", to: "/app/dashboard", icon: LayoutDashboard },
-  { label: "Video Studio", to: "/app/video-studio", icon: Video, soon: true },
+  { label: "Video Studio", to: "/app/video-studio", icon: Video },
   { label: "Image Studio", to: "/app/image-studio", icon: Image },
   { label: "My Creations", to: "/app/creations", icon: Film },
   { label: "My Projects", to: "/app/projects", icon: FolderKanban, soon: true },

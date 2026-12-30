@@ -174,11 +174,11 @@ export function DashboardPage() {
           <div>
             <h2 className="text-base font-semibold text-zinc-100">Quick Creation Shortcuts</h2>
             <p className="mt-1 text-xs text-zinc-400">
-              Text-to-Image is live in Image Studio; Video Studio connects in Phase 6.
+              Text-to-Video and Text-to-Image are live; Image-to-Image &amp; I2V unlock in Phase 7.
             </p>
           </div>
           <span className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-medium text-indigo-300">
-            Image Studio Live
+            Studios Live
           </span>
         </div>
 
@@ -236,11 +236,21 @@ export function DashboardPage() {
                 >
                   <div className="aspect-square overflow-hidden bg-zinc-950">
                     {item.preview_url ? (
-                      <img
-                        src={item.preview_url}
-                        alt={item.prompt_snapshot}
-                        className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
-                      />
+                      item.media_type === "video" ? (
+                        <video
+                          src={item.preview_url}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <img
+                          src={item.preview_url}
+                          alt={item.prompt_snapshot}
+                          className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                        />
+                      )
                     ) : (
                       <div className="flex h-full items-center justify-center text-xs text-zinc-500">
                         <Image className="h-5 w-5" />

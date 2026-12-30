@@ -19,6 +19,7 @@ import {
   PageHeader,
   SurfaceCard,
 } from "../components/ui";
+import { GenerationProgressPanel } from "../components/GenerationProgressPanel";
 import { useAuth } from "../context/AuthContext";
 import {
   analyzePromptText,
@@ -583,20 +584,14 @@ export function ImageStudioPage() {
                 </div>
               </div>
             </div>
+          ) : isJobInFlight && activeJob ? (
+            <GenerationProgressPanel job={activeJob} kind="image" />
           ) : (
             <EmptyStateCard
               icon={Image}
               badge={activeJob ? activeJob.status_label : "Ready for Text-to-Image"}
-              title={
-                isJobInFlight
-                  ? `Status: ${activeJob?.status_label}`
-                  : "No generated image preview yet"
-              }
-              description={
-                isJobInFlight
-                  ? "Your job is saved in Supabase PostgreSQL and safe across page refreshes. Waiting for Cloudflare Workers AI and private storage save."
-                  : "Submit a prompt in English, Hindi, or Hinglish to generate an image and save it automatically to private Supabase Storage."
-              }
+              title="No generated image preview yet"
+              description="Submit a prompt in English, Hindi, or Hinglish to generate an image and save it automatically to private Supabase Storage."
             />
           )}
         </SurfaceCard>

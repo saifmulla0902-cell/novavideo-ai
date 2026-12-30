@@ -46,14 +46,17 @@
 - [x] Implement private Supabase Storage integration (`storage_service.py`), 50 MB per-user storage cap, signed previews/downloads, delete quota reclaim, and media reporting
 - [x] Implement persistent image generation flow (`POST /api/v1/generations/image`, status polling, history, media endpoints, and startup interrupted-job recovery refunding once)
 - [x] Make Image Studio (Text-to-Image only; Image-to-Image kept disabled Phase 7), My Creations, Generation History, Dashboard Recent Creations, and signed downloads live
-- [ ] Run final backend `pytest -v` and frontend `npm run build` after latest fixes
+- [x] Run final backend `pytest -v` (24 passed, 1 skipped) and frontend `npm run build`
 - [x] Live Cloudflare Workers AI verification reported working by user (Phase 5 complete)
 
 ## Phase 6: Text-to-Video with Persistent Job Queue
-- [ ] Step 1: Create free Hugging Face Read access token and configure `HF_TOKEN` & `HF_VIDEO_SPACE` in `backend/.env`
-- [ ] Step 2: Verify live Wan-family ZeroGPU Space API, durations, resolutions, aspect ratios, and GPU quota
-- [ ] Step 3: Implement `VideoProvider` (`gradio_client`), queue worker, concurrency=1, timeout/recovery, safety check, and exact refunds
-- [ ] Step 4: Test failure/refund logic and run 1 real Text-to-Video end-to-end verification
+- [x] Step 1: Create free Hugging Face Read access token and configure `HF_TOKEN` & `HF_VIDEO_SPACE` in `backend/.env`
+- [x] Step 2: Verify live Wan-family ZeroGPU Space (`Upsampler/wan-2-2-14b-text-to-video`: `4s`, `480p`, `16:9`/`9:16`/`1:1`, ~39–40 GPU s/video, 300s/day HF free quota)
+- [x] Step 3: Implement `HuggingFaceWanVideoProvider` (`gradio_client`), queue worker with concurrency=1, timeout/recovery, safety check, app-wide 5/day limit, MP4 storage, README third-party notice, and Video Studio UI
+- [x] Run isolated failure/refund/concurrency tests (`tests/test_video_generation.py` — 31 passed, 1 skipped) and verify 1 real Text-to-Video generation end-to-end (confirmed by user)
+- [x] Add live animated `GenerationProgressPanel` with elapsed timer & honest indeterminate shimmer bar (no fake percentages)
+- [x] Record actual measured video generation time in `docs/free_tier_limits.md` (`62.68s` / `62,676 ms`, `334,949 bytes`, `832x480`)
+- [x] Run final `npm run build` (`2.93s`) & `pytest -v` (`31 passed, 1 skipped`) after progress animation update before committing Phase 6
 
 ## Phase 7: Image Editing, Image-to-Video, Projects, Scene Builder
 - [ ] Pending

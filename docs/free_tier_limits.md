@@ -46,10 +46,16 @@ All limits below were verified from official provider documentation before imple
 - **Quota Reset:** Resets **24 hours after the first GPU usage** of the cycle.
 - **Per-Call Execution Cap:** Individual `@spaces.GPU` calls are typically capped at **60–120 seconds** depending on the Space decorator.
 - **Behavior When Exhausted:** Returns HTTP `429` / ZeroGPU quota-exceeded error. NovaVideo AI must refund the job's credits atomically and display: `"Today's free GPU quota is finished. Please try again later."`
-- **Wan-Family Space Constraints (To Verify Live via `client.view_api()` in Phase 6):**
-  - Accelerated ZeroGPU Spaces such as `Wan-AI/Wan2.1` and `zerogpu-aoti/wan2-2-14b-fast` / `Wan 2.2 14B Fast T2V` typically constrain generations to ~**5 seconds (81 frames at 16 fps)** and specific compiled resolutions (commonly 480p such as `832x480` or 720p `1280x720`).
-  - Per Project Section 2: *only durations, resolutions, and aspect ratios verified as supported by the connected Space API will be exposed in the UI.*
-  - App-wide daily video generation limit in `system_settings` must stay conservative (e.g., **5–8 videos/day** app-wide by default) so the shared 300s/day HF ZeroGPU allocation is respected truthfully.
+- **Verified Live Space (`Upsampler/wan-2-2-14b-text-to-video`):**
+  - Model: `Wan-AI/Wan2.2-T2V-A14B-Diffusers` + 4-step Lightning LoRA + FP8 + AoTI compilation (`hw=zero-a10g`).
+  - Endpoint: `/generate_video` (returns MP4 at 16 fps + seed).
+  - Supported settings verified from live `app.py` & `gradio_client.view_api()`:
+    - Duration: max `5.0s` (8–80 frames @ 16 fps) -> NovaVideo AI exposes **`4 seconds`** (`65` frames) and disables unsupported `6s`/`8s`.
+    - Resolution: **`480p` only** (`832×480` for `16:9`, `480×832` for `9:16`, `640×640` for `1:1`); `720p` is unsupported on this Space.
+    - Negative prompt: Supported.
+  - **Estimated ZeroGPU Consumption per Video:** `@spaces.GPU(duration=get_duration)` reserves **~39–40 seconds** per `4s` `480p` video at 4 steps (~7 videos max per 300s free daily quota).
+  - **Actual Observed End-to-End Test Timing (Phase 6 Live Run):** Job `98a8a976-92cf-449b-9c79-6cb595e1d6f7` (`4s`, `480p`, `16:9` `832×480` on `Upsampler/wan-2-2-14b-text-to-video`) completed end-to-end (including ZeroGPU queue wait + inference + private Supabase MP4 upload) in **`62.68s` (`62,676 ms`)** with MP4 size **`334,949 bytes`** (`~327 KB`).
+  - **NovaVideo AI Guardrails:** App-wide `daily_video_generation_limit` stays at **`5` videos/day** in `system_settings` (~200s max GPU reservation), concurrency strictly capped to **1 active video provider job** at a time, and Space ID configurable via `HF_VIDEO_SPACE` in `backend/.env`.
 
 ---
 

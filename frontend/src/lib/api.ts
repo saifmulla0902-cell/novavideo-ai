@@ -283,6 +283,7 @@ export interface GenerationJobOut {
   status_label: string;
   original_prompt: string;
   normalized_prompt: string | null;
+  negative_prompt: string | null;
   detected_language: string | null;
   provider_name: string | null;
   model_name: string | null;
@@ -516,4 +517,80 @@ export async function reportMediaItem(
     throw new Error(await parseErrorMessage(res));
   }
   return (await res.json()) as MediaAssetOut;
+}
+
+export interface VideoCapabilitiesResponse {
+  provider_name: string;
+  model_id: string;
+  is_configured: boolean;
+  provider_message: string;
+  supported_durations: number[];
+  supported_resolutions: string[];
+  supported_aspect_ratios: string[];
+  supports_image_to_video: boolean;
+  supports_negative_prompt: boolean;
+  max_prompt_length: number;
+  estimated_gpu_seconds: number;
+  daily_video_used: number;
+  daily_video_limit: number;
+  storage_used_bytes: number;
+  storage_cap_bytes: number;
+}
+
+export async function fetchVideoCapabilities(
+  accessToken: string,
+): Promise<VideoCapabilitiesResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/generations/video/capabilities`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as VideoCapabilitiesResponse;
+}
+
+export async function createVideoGeneration(
+  accessToken: string,
+  payload: {
+    prompt: string;
+    negative_prompt?: string | null;
+    duration_seconds: number;
+    resolution: string;
+    aspect_ratio: string;
+    project_id?: string | null;
+  },
+  idempotencyKey: string,
+): Promise<GenerationCreateResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/generations/video`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as GenerationCreateResponse;
+}
+
+export async function cancelGenerationJob(
+  accessToken: string,
+  jobId: string,
+): Promise<GenerationStatusResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/generations/${jobId}/cancel`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as GenerationStatusResponse;
 }

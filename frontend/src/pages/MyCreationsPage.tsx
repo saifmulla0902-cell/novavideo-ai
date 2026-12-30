@@ -9,6 +9,7 @@ import {
   FolderPlus,
   HardDrive,
   Image,
+  Play,
   RefreshCw,
   Trash2,
   X,
@@ -149,7 +150,7 @@ export function MyCreationsPage() {
               [
                 { id: "all", label: `All (${total})` },
                 { id: "image", label: "Images" },
-                { id: "video", label: "Videos (Phase 6)" },
+                { id: "video", label: "Videos" },
               ] as const
             ).map((tab) => (
               <button
@@ -204,11 +205,28 @@ export function MyCreationsPage() {
                   className="group relative aspect-square w-full overflow-hidden bg-zinc-950 text-left"
                 >
                   {item.preview_url ? (
-                    <img
-                      src={item.preview_url}
-                      alt={item.prompt_snapshot}
-                      className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.02]"
-                    />
+                    item.media_type === "video" ? (
+                      <>
+                        <video
+                          src={item.preview_url}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          className="h-full w-full object-cover"
+                        />
+                        <span className="absolute inset-0 flex items-center justify-center bg-black/25 transition group-hover:bg-black/15">
+                          <span className="flex h-10 w-10 items-center justify-center rounded-full border border-white/25 bg-zinc-950/80 text-white">
+                            <Play className="ml-0.5 h-4 w-4" />
+                          </span>
+                        </span>
+                      </>
+                    ) : (
+                      <img
+                        src={item.preview_url}
+                        alt={item.prompt_snapshot}
+                        className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.02]"
+                      />
+                    )
                   ) : (
                     <div className="flex h-full flex-col items-center justify-center p-4 text-center text-xs text-zinc-500">
                       <Image className="mb-2 h-6 w-6 text-zinc-600" />
@@ -217,6 +235,7 @@ export function MyCreationsPage() {
                   )}
                   <span className="absolute top-3 left-3 rounded-md border border-zinc-700/80 bg-zinc-950/85 px-2 py-0.5 text-[10px] font-medium uppercase text-zinc-200 backdrop-blur-xs">
                     {item.media_type}
+                    {item.duration_seconds ? ` · ${item.duration_seconds}s` : ""}
                   </span>
                   {item.is_reported && (
                     <span className="absolute top-3 right-3 rounded-md border border-amber-500/40 bg-amber-950/90 px-2 py-0.5 text-[10px] font-medium text-amber-300">
@@ -332,11 +351,21 @@ export function MyCreationsPage() {
             </div>
             <div className="max-h-[65vh] overflow-auto bg-black/60 p-4 text-center">
               {previewItem.preview_url ? (
-                <img
-                  src={previewItem.preview_url}
-                  alt={previewItem.prompt_snapshot}
-                  className="mx-auto max-h-[55vh] rounded-lg object-contain"
-                />
+                previewItem.media_type === "video" ? (
+                  <video
+                    src={previewItem.preview_url}
+                    controls
+                    autoPlay
+                    playsInline
+                    className="mx-auto max-h-[55vh] w-full rounded-lg"
+                  />
+                ) : (
+                  <img
+                    src={previewItem.preview_url}
+                    alt={previewItem.prompt_snapshot}
+                    className="mx-auto max-h-[55vh] rounded-lg object-contain"
+                  />
+                )
               ) : (
                 <p className="py-12 text-xs text-zinc-400">Preview unavailable</p>
               )}
