@@ -1,13 +1,20 @@
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.security import AuthenticatedUser, get_current_user
+from app.db.session import get_db
 from app.providers.base import ProviderExecutionError, ProviderQuotaError
 from app.providers.cloudflare import CloudflareImageProvider
 from app.schemas.prompts import (
     PromptAnalysisResponse,
     PromptRequest,
     SupportedLanguagesResponse,
+)
+from app.services.credit_service import (
+    CF_NEURON_COSTS,
+    check_cf_neuron_quota,
+    record_cf_neuron_usage,
 )
 from app.services.moderation_service import check_text_safety
 from app.services.prompt_service import get_supported_languages, normalize_prompt
@@ -22,13 +29,33 @@ def get_prompt_ai_client(settings: Settings = Depends(get_settings)) -> Cloudfla
 def _analyze_impl(
     payload: PromptRequest,
     ai_client: CloudflareImageProvider,
+    *,
+    db: Session | None = None,
 ) -> PromptAnalysisResponse:
+    if db is not None and ai_client.is_configured():
+        check_cf_neuron_quota(db, additional_neurons=CF_NEURON_COSTS["text_safety"])
+
+    def _track(category: str) -> None:
+        if db is not None:
+            record_cf_neuron_usage(db, category=category, neurons=CF_NEURON_COSTS[category])
+
     try:
         normalized = normalize_prompt(payload.prompt, ai_client=ai_client)
-        safety_orig = check_text_safety(normalized.original_prompt, ai_client=ai_client)
+        if normalized.used_ai_normalization:
+            _track("translation")
+
+        safety_orig = check_text_safety(
+            normalized.original_prompt,
+            ai_client=ai_client,
+            on_ai_call=lambda: _track("text_safety"),
+        )
         safety_final = safety_orig
         if safety_orig.is_safe and normalized.was_translated:
-            safety_final = check_text_safety(normalized.normalized_prompt, ai_client=ai_client)
+            safety_final = check_text_safety(
+                normalized.normalized_prompt,
+                ai_client=ai_client,
+                on_ai_call=lambda: _track("text_safety"),
+            )
     except ProviderQuotaError as exc:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
     except ProviderExecutionError as exc:
@@ -56,8 +83,11 @@ def list_supported_languages() -> SupportedLanguagesResponse:
 def analyze_prompt(
     payload: PromptRequest,
     _current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
     ai_client: CloudflareImageProvider = Depends(get_prompt_ai_client),
 ) -> PromptAnalysisResponse:
+    """Analyze language and safety of a draft prompt without consuming user generation credits."""
+    return _analyze_impl(payload, ai_client, db=db)
     """Detect language, normalize prompt, and evaluate safety without deducting credits."""
     return _analyze_impl(payload, ai_client)
 

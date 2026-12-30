@@ -1,6 +1,14 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
+from io import BytesIO
+
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+MAX_UPLOAD_IMAGE_BYTES = 10_485_760  # 10 MB upload limit
+FLUX2_KLEIN_MAX_INPUT_EDGE = 504  # Strictly smaller than Cloudflare's 512x512 cap
+SUPPORTED_UPLOAD_IMAGE_FORMATS = {"PNG", "JPEG", "WEBP"}
+SUPPORTED_UPLOAD_IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/webp")
 
 
 class ProviderError(Exception):
@@ -30,12 +38,45 @@ class ImageCapabilities:
 
 
 @dataclass(frozen=True)
+class ImageEditCapabilities:
+    provider_name: str
+    model_id: str
+    vision_safety_model: str
+    supported_aspect_ratios: tuple[str, ...]
+    supported_input_mime_types: tuple[str, ...]
+    max_input_bytes: int
+    max_input_dimension: int
+    max_prompt_length: int
+
+
+@dataclass(frozen=True)
 class ImageGenerationInput:
     original_prompt: str
     normalized_prompt: str
     quality: str = "standard"
     aspect_ratio: str = "1:1"
     seed: int | None = None
+
+
+@dataclass(frozen=True)
+class ImageEditInput:
+    original_prompt: str
+    normalized_prompt: str
+    input_image_bytes: bytes
+    input_mime_type: str = "image/png"
+    aspect_ratio: str = "1:1"
+    width: int = 1024
+    height: int = 1024
+    seed: int | None = None
+
+
+@dataclass(frozen=True)
+class VisionSafetyResult:
+    is_safe: bool
+    contains_real_person: bool
+    is_minor: bool
+    summary: str
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +147,81 @@ class ImageProvider(ABC):
 
     @abstractmethod
     def generate_image(self, request: ImageGenerationInput) -> ImageGenerationOutput: ...
+
+    def is_vision_safety_configured(self) -> bool:
+        return False
+
+    def edit_capabilities(self) -> ImageEditCapabilities:
+        return ImageEditCapabilities(
+            provider_name=self.provider_name,
+            model_id="not-configured",
+            vision_safety_model="not-configured",
+            supported_aspect_ratios=("1:1",),
+            supported_input_mime_types=SUPPORTED_UPLOAD_IMAGE_MIME_TYPES,
+            max_input_bytes=MAX_UPLOAD_IMAGE_BYTES,
+            max_input_dimension=FLUX2_KLEIN_MAX_INPUT_EDGE,
+            max_prompt_length=1500,
+        )
+
+    def inspect_image_safety(
+        self,
+        image_bytes: bytes,
+        *,
+        mime_type: str = "image/png",
+    ) -> VisionSafetyResult:
+        raise ProviderNotConfiguredError("Uploaded image safety check is unavailable.")
+
+    def edit_image(self, request: ImageEditInput) -> ImageGenerationOutput:
+        raise ProviderNotConfiguredError("Image editing provider is not configured yet.")
+
+
+def prepare_uploaded_image_for_edit(
+    raw_bytes: bytes,
+    *,
+    max_bytes: int = MAX_UPLOAD_IMAGE_BYTES,
+    max_edge: int = FLUX2_KLEIN_MAX_INPUT_EDGE,
+) -> tuple[bytes, str, int, int]:
+    """
+    Strictly validate uploaded image type, byte size, pixel integrity, strip EXIF metadata,
+    and normalize resolution below Cloudflare FLUX.2 klein's 512x512 input constraint.
+    """
+    if not raw_bytes:
+        raise ProviderExecutionError("Uploaded image file is empty.")
+    if len(raw_bytes) > max_bytes:
+        max_mb = max_bytes // (1024 * 1024)
+        raise ProviderExecutionError(f"Uploaded image exceeds the {max_mb} MB limit.")
+
+    try:
+        with Image.open(BytesIO(raw_bytes)) as img:
+            fmt = (img.format or "").upper()
+            if fmt not in SUPPORTED_UPLOAD_IMAGE_FORMATS:
+                raise ProviderExecutionError(
+                    "Unsupported uploaded image type. Only PNG, JPEG, and WebP images are allowed."
+                )
+            img.verify()
+
+        with Image.open(BytesIO(raw_bytes)) as verified_img:
+            verified_img.load()
+            w, h = verified_img.size
+            if w <= 0 or h <= 0 or (w * h) > 40_000_000:
+                raise ProviderExecutionError("Uploaded image dimensions are invalid or too large.")
+
+            normalized = ImageOps.exif_transpose(verified_img)
+            if normalized.mode not in ("RGB", "RGBA"):
+                normalized = normalized.convert("RGBA" if "A" in normalized.getbands() else "RGB")
+
+            if normalized.width >= 512 or normalized.height >= 512:
+                normalized.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+
+            out_buf = BytesIO()
+            normalized.save(out_buf, format="PNG", optimize=True)
+            return out_buf.getvalue(), "image/png", int(normalized.width), int(normalized.height)
+    except ProviderExecutionError:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
+        raise ProviderExecutionError(
+            "Uploaded file is not a valid PNG, JPEG, or WebP image."
+        ) from exc
 
 
 class VideoProvider(ABC):

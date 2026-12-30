@@ -30,12 +30,15 @@ All limits below were verified from official provider documentation before imple
     - Cost: **4.80 Neurons** per 512×512 tile + **9.60 Neurons** per step.
     - Supported params on Workers AI: `prompt` (1–2048 chars), `steps` (max 8), `seed` (optional).
     - **Important constraint:** Workers AI `flux-1-schnell` does **not** process `width`, `height`, `guidance`, or `negativePrompt` parameters (those are ignored by the binding). Therefore, MVP UI using `flux-1-schnell` must NOT expose unsupported custom resolution/aspect-ratio controls unless routed to a model that supports them.
-  - **`@cf/black-forest-labs/flux-2-klein-4b`** (available on Workers Free; Phase 7 Image Editing / multi-aspect candidate):
-    - Cost: **104.20 Neurons** per first MP (minimum 1 MP / 1024×1024) + **104.20 Neurons** per subsequent MP + **21.48 Neurons** per input image MP.
-    - Input format: `multipart/form-data`, fixed **4 steps** (not adjustable), supports `prompt`, `width`, `height`, and up to 4 reference images.
-  - **Content Moderation / Prompt Normalization Candidates on Workers AI:**
-    - `@cf/meta/llama-guard-3-8b` (safety classification): ~44,003 Neurons / 1M input tokens, ~2,730 Neurons / 1M output tokens (tiny per prompt: <10 Neurons per check).
-    - `@cf/meta/llama-3.1-8b-instruct-fast` (multilingual detection & normalization to English; fast FP8/quantized variant priced ~4,119 Neurons / 1M input tokens and ~34,868 Neurons / 1M output tokens) sharing the same 10,000 Neurons/day free pool. Only invoked on non-English or mixed-language prompts so ASCII English prompts cost 0 text Neurons.
+  - **`@cf/black-forest-labs/flux-2-klein-4b`** (Feature 1 Image-to-Image editing — `image_standard_editing` = 5 credits):
+    - Cost: **104.20 Neurons** per first MP output (minimum 1 MP / 1024×1024) + **21.48 Neurons** per input image MP (~**126 Neurons** per edit call).
+    - Input format: `multipart/form-data`, fixed **4 steps** (not adjustable), `input_image_0` strictly **< 512×512 px** (backend validates type/size ≤ 10 MB via Pillow, strips EXIF, and scales below 512px cleanly).
+    - Output aspect ratios supported (`~1 MP` free-tier safe targets): `1:1` (1024×1024), `4:3` (1024×768), `3:4` (768×1024), `16:9` (1280×720), `9:16` (720×1280).
+  - **Content Moderation, Vision Safety & Prompt Normalization on Workers AI (sharing the 10,000 Neurons/day pool):**
+    - `@cf/meta/llama-3.2-11b-vision-instruct` (uploaded image fail-closed safety inspection & real-person check): ~4,410 Neurons / 1M input tokens, ~61,493 Neurons / 1M output tokens (~16 Neurons per inspection). **Requires one-time Meta license acceptance (`{"prompt": "agree"}`).**
+    - `@cf/meta/llama-guard-3-8b` (prompt & combined context safety classification): ~44,003 Neurons / 1M input tokens, ~2,730 Neurons / 1M output tokens (~10 Neurons per check).
+    - `@cf/meta/llama-3.1-8b-instruct-fast` (multilingual detection & normalization to English + real-person context review): ~4,119 Neurons / 1M input tokens and ~34,868 Neurons / 1M output tokens (~8 Neurons per non-ASCII/mixed-language call).
+    - **App-Wide Cloudflare Neuron Guardrail:** Tracked in `system_settings` (`daily_cf_neurons_usage` / `daily_cf_neuron_limit` = **9,500 Neurons/day** default, resetting at `00:00 UTC`), counting translation, text safety, vision safety (even when blocked), and image generation/editing calls.
 
 ---
 

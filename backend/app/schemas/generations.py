@@ -19,6 +19,24 @@ class ImageCapabilitiesResponse(BaseModel):
     storage_cap_bytes: int
 
 
+class ImageEditCapabilitiesResponse(BaseModel):
+    provider_name: str
+    model_id: str
+    vision_safety_model: str
+    is_configured: bool
+    provider_message: str
+    supported_aspect_ratios: list[str]
+    supported_input_mime_types: list[str]
+    max_input_bytes: int
+    max_input_dimension: int
+    max_prompt_length: int
+    credit_cost: int
+    cf_neurons_used: int
+    cf_neurons_limit: int
+    storage_used_bytes: int
+    storage_cap_bytes: int
+
+
 class VideoCapabilitiesResponse(BaseModel):
     provider_name: str
     model_id: str

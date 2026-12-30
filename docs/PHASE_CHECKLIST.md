@@ -65,11 +65,19 @@
 - [x] Postponed items marked visibly disabled `"Coming soon"`: Image-to-Image editing (`ImageStudioPage.tsx`), Image-to-Video (`VideoStudioPage.tsx`), and Clip Trim (`MyProjectsPage.tsx`)
 
 ## Phase 8: Admin Panel
-- [x] Backend admin endpoints (`backend/app/api/v1/admin.py`, `admin_service.py`, `schemas/admin.py`) protected strictly by `Depends(require_admin)`: overview stats, provider status, storage usage, searchable user list, filterable job list, manual job refund, audited credit adjustment (`credit_ledger` `admin_adjustment`), pricing rules, and system daily/storage limits
+- [x] Backend admin endpoints (`backend/app/api/v1/admin.py`, `admin_service.py`, `schemas/admin.py`) protected strictly by `Depends(require_admin)`: overview stats, provider status, storage usage, searchable user list (name, email, joined date, last login — zero passwords), filterable job list, manual job refund, audited credit adjustment (`credit_ledger` `admin_adjustment`), pricing rules, and system daily/neuron/storage limits
 - [x] Database-only admin promotion instructions documented in `README.md` (zero public promote endpoints)
 - [x] Frontend `AdminPanelPage.tsx` + role-gated `<AdminRoute />` + hidden sidebar navigation for non-admin users (`AppLayout.tsx`)
-- [x] Isolated tests in `backend/tests/test_admin.py` verifying normal users receive `403` on every admin API and audited credit adjustments/settings updates behave accurately without AI calls
-- [ ] Run `pytest -v`, `npm run build`, promote admin in Supabase SQL Editor, and verify live Admin Panel with real data before approval
+- [x] Isolated tests in `backend/tests/test_admin.py` + `last_login_at` update test in `test_auth.py`
+
+## Pre-Phase 9 Feature 1: Image-to-Image Editing (`@cf/black-forest-labs/flux-2-klein-4b`, 5 credits)
+- [x] Verify FLUX.2 klein 4B multipart input support (<512×512), fixed 4-step config, and neuron costs in `docs/free_tier_limits.md`
+- [x] Upload validation & Pillow normalization (`<= 10 MB`, PNG/JPEG/WebP, EXIF strip, scaled `< 512×512`) + required rights/no-misleading-real-people confirmation
+- [x] Fail-closed image vision safety check (`@cf/meta/llama-3.2-11b-vision-instruct`) + text moderation (`@cf/meta/llama-guard-3-8b`) + anti-misleading real-person safeguards before credit deduction (`0` credits on error/unavailability/unsafe)
+- [x] App-wide daily Cloudflare neuron counter & limit (`daily_cf_neuron_limit` in `system_settings`) counting safety checks, translation, and image generations/edits
+- [x] Frontend `Image-to-Image Editing` tab unlocked in `ImageStudioPage.tsx` (`Image-to-Video` & `Clip Trim` remain `Coming soon`)
+- [x] Isolated tests in `backend/tests/test_image_editing.py` (`0` real AI calls)
+- [x] Install new requirements (`Pillow`, `python-multipart`), accept Meta Llama 3.2 Vision one-time license (`agree`), run `pytest -v` (`41 passed, 1 skipped`) + `npm run build` (`6.31s`), and verify real Image-to-Image edit live (confirmed by user)
 
 ## Phase 9: Testing, Bug Fixes, Documentation
 - [ ] Pending

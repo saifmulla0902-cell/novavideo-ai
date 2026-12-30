@@ -12,6 +12,7 @@ from app.core.config import Settings, get_settings
 from app.db.models import CreditWallet, GenerationJob, MediaAsset, Profile, Project, SystemSetting
 from app.db.session import _get_session_factory
 from app.providers.base import (
+    ImageEditInput,
     ImageGenerationInput,
     ImageProvider,
     ProviderError,
@@ -19,8 +20,9 @@ from app.providers.base import (
     ProviderQuotaError,
     VideoGenerationInput,
     VideoProvider,
+    prepare_uploaded_image_for_edit,
 )
-from app.providers.cloudflare import CloudflareImageProvider
+from app.providers.cloudflare import FLUX2_KLEIN_DIMENSIONS, CloudflareImageProvider
 from app.providers.huggingface import HuggingFaceWanVideoProvider
 from app.schemas.credits import QuoteRequest
 from app.schemas.generations import (
@@ -29,6 +31,7 @@ from app.schemas.generations import (
     GenerationListResponse,
     GenerationStatusResponse,
     ImageCapabilitiesResponse,
+    ImageEditCapabilitiesResponse,
     ImageGenerationRequest,
     MediaAssetOut,
     MediaDeleteResponse,
@@ -38,15 +41,23 @@ from app.schemas.generations import (
     VideoGenerationRequest,
 )
 from app.services.credit_service import (
+    CF_NEURON_COSTS,
     IMAGE_JOB_TYPES,
     QUOTA_EXCEEDED_MESSAGE,
     VIDEO_JOB_TYPES,
+    check_cf_neuron_quota,
+    get_cf_neuron_limit,
+    get_cf_neuron_usage,
     get_credit_balances,
     quote_generation,
+    record_cf_neuron_usage,
     refund_failed_job,
     reserve_generation_credits,
 )
-from app.services.moderation_service import enforce_prompt_safety
+from app.services.moderation_service import (
+    enforce_prompt_safety,
+    enforce_uploaded_image_and_edit_safety,
+)
 from app.services.prompt_service import (
     NormalizedPromptResult,
     clean_prompt_text,
@@ -149,6 +160,47 @@ def get_image_capabilities(
     )
 
 
+def get_image_edit_capabilities(
+    db: Session,
+    user_id: uuid.UUID,
+    image_provider: ImageProvider,
+) -> ImageEditCapabilitiesResponse:
+    caps = image_provider.edit_capabilities()
+    configured = image_provider.is_configured() and image_provider.is_vision_safety_configured()
+    profile = db.scalar(select(Profile).where(Profile.id == user_id))
+    used_bytes = int(profile.storage_used_bytes if profile else 0)
+    cap_bytes = get_per_user_storage_cap_bytes(db)
+    cf_used, _ = get_cf_neuron_usage(db)
+    cf_limit = get_cf_neuron_limit(db)
+    edit_quote = quote_generation(
+        db,
+        user_id,
+        QuoteRequest(media_type="image", quality="standard_editing"),
+    )
+
+    return ImageEditCapabilitiesResponse(
+        provider_name=caps.provider_name,
+        model_id=caps.model_id,
+        vision_safety_model=caps.vision_safety_model,
+        is_configured=configured,
+        provider_message=(
+            "Cloudflare Workers AI FLUX.2 klein editor and vision safety model are ready."
+            if configured
+            else "AI image editing or vision safety service is not configured yet."
+        ),
+        supported_aspect_ratios=list(caps.supported_aspect_ratios),
+        supported_input_mime_types=list(caps.supported_input_mime_types),
+        max_input_bytes=caps.max_input_bytes,
+        max_input_dimension=caps.max_input_dimension,
+        max_prompt_length=caps.max_prompt_length,
+        credit_cost=edit_quote.credit_cost,
+        cf_neurons_used=cf_used,
+        cf_neurons_limit=cf_limit,
+        storage_used_bytes=used_bytes,
+        storage_cap_bytes=cap_bytes,
+    )
+
+
 def get_video_capabilities(
     db: Session,
     user_id: uuid.UUID,
@@ -179,6 +231,47 @@ def get_video_capabilities(
         estimated_gpu_seconds=caps.estimated_gpu_seconds,
         daily_video_used=balances.app_daily_usage.video_used,
         daily_video_limit=balances.app_daily_usage.video_limit,
+        storage_used_bytes=used_bytes,
+        storage_cap_bytes=cap_bytes,
+    )
+
+
+def get_image_edit_capabilities(
+    db: Session,
+    user_id: uuid.UUID,
+    image_provider: ImageProvider,
+) -> ImageEditCapabilitiesResponse:
+    caps = image_provider.edit_capabilities()
+    configured = image_provider.is_configured() and image_provider.is_vision_safety_configured()
+    profile = db.scalar(select(Profile).where(Profile.id == user_id))
+    used_bytes = int(profile.storage_used_bytes if profile else 0)
+    cap_bytes = get_per_user_storage_cap_bytes(db)
+    cf_used, _ = get_cf_neuron_usage(db)
+    cf_limit = get_cf_neuron_limit(db)
+    edit_quote = quote_generation(
+        db,
+        user_id,
+        QuoteRequest(media_type="image", quality="standard_editing"),
+    )
+
+    return ImageEditCapabilitiesResponse(
+        provider_name=caps.provider_name,
+        model_id=caps.model_id,
+        vision_safety_model=caps.vision_safety_model,
+        is_configured=configured,
+        provider_message=(
+            "Cloudflare Workers AI FLUX.2 klein editor and vision safety model are ready."
+            if configured
+            else "AI image editing or vision safety service is not configured yet."
+        ),
+        supported_aspect_ratios=list(caps.supported_aspect_ratios),
+        supported_input_mime_types=list(caps.supported_input_mime_types),
+        max_input_bytes=caps.max_input_bytes,
+        max_input_dimension=caps.max_input_dimension,
+        max_prompt_length=caps.max_prompt_length,
+        credit_cost=edit_quote.credit_cost,
+        cf_neurons_used=cf_used,
+        cf_neurons_limit=cf_limit,
         storage_used_bytes=used_bytes,
         storage_cap_bytes=cap_bytes,
     )
@@ -397,17 +490,31 @@ def _preflight_and_moderate(
 
     text_client = prompt_assistant if (prompt_assistant and hasattr(prompt_assistant, "run_text_chat")) else None
     mod_client = prompt_assistant if (prompt_assistant and hasattr(prompt_assistant, "run_moderation_check")) else None
+    if prompt_assistant is not None and prompt_assistant.is_configured():
+        check_cf_neuron_quota(db, additional_neurons=CF_NEURON_COSTS["text_safety"])
+
+    def _track_text_safety() -> None:
+        record_cf_neuron_usage(
+            db, category="text_safety", neurons=CF_NEURON_COSTS["text_safety"]
+        )
+
     try:
         normalized_res = normalize_prompt(original_prompt, ai_client=text_client)  # type: ignore[arg-type]
+        if normalized_res.used_ai_normalization:
+            record_cf_neuron_usage(
+                db, category="translation", neurons=CF_NEURON_COSTS["translation"]
+            )
         enforce_prompt_safety(
             original_prompt=normalized_res.original_prompt,
             normalized_prompt=normalized_res.normalized_prompt,
             ai_client=mod_client,  # type: ignore[arg-type]
+            on_ai_call=_track_text_safety,
         )
         if negative_prompt and negative_prompt.strip():
             enforce_prompt_safety(
                 original_prompt=negative_prompt.strip(),
                 ai_client=mod_client,  # type: ignore[arg-type]
+                on_ai_call=_track_text_safety,
             )
     except ProviderQuotaError as exc:
         raise HTTPException(
@@ -832,6 +939,302 @@ def process_image_generation_job(
                     normalized_prompt=job.normalized_prompt or job.original_prompt,
                     quality=quality,
                     aspect_ratio=aspect_ratio,
+                    seed=seed,
+                )
+            )
+
+            job.status = "saving"
+            job.updated_at = datetime.now(timezone.utc)
+            db.commit()
+
+            uploaded_path = _persist_generated_asset(
+                db,
+                job=job,
+                media_type="image",
+                raw_bytes=output.image_bytes,
+                mime_type=output.mime_type,
+                object_path=f"users/{job.user_id}/images/{job.id}.{output.file_extension}",
+                width=output.width,
+                height=output.height,
+                duration_seconds=None,
+                aspect_ratio=output.aspect_ratio,
+                provider_name=output.provider_name,
+                model_name=output.model_name,
+                start_monotonic=start_monotonic,
+                storage_service=storage_service,
+            )
+        except Exception as exc:
+            _handle_worker_exception(
+                db,
+                job_id=job_id,
+                exc=exc,
+                uploaded_path=uploaded_path,
+                start_monotonic=start_monotonic,
+                storage_service=storage_service,
+            )
+
+
+def submit_image_edit_generation(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    raw_prompt: str,
+    raw_image_bytes: bytes,
+    aspect_ratio: str,
+    confirm_image_rights: bool,
+    project_id: uuid.UUID | None,
+    seed: int | None,
+    idempotency_key: str,
+    image_provider: ImageProvider,
+    storage_service: StorageService,
+) -> tuple[GenerationCreateResponse, bool, bytes, str]:
+    """
+    Validate upload & user rights confirmation, enforce fail-closed vision + prompt safety,
+    count Cloudflare neurons (even when blocked), atomically reserve 5 image credits, and
+    return prepared input bytes for background FLUX.2 klein execution.
+    """
+    if not image_provider.is_configured() or not image_provider.is_vision_safety_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Uploaded image safety check or AI editing provider is unavailable. No credits were charged.",
+        )
+    if not storage_service.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Private cloud storage is not configured yet.",
+        )
+
+    cleaned_key = idempotency_key.strip()
+    if not cleaned_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Idempotency-Key header is required.",
+        )
+
+    if not confirm_image_rights:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "You must confirm you have permission to edit this image and will not "
+                "create misleading content of real people."
+            ),
+        )
+
+    caps = image_provider.edit_capabilities()
+    if aspect_ratio not in caps.supported_aspect_ratios:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Connected model ({caps.model_id}) supports aspect ratios "
+                f"{', '.join(caps.supported_aspect_ratios)} only."
+            ),
+        )
+
+    replay = _replay_existing_job(
+        db,
+        user_id=user_id,
+        scoped_key=f"{user_id}:{cleaned_key}",
+        wallet_type="image",
+        storage_service=storage_service,
+    )
+    if replay is not None:
+        return replay, False, b"", "image/png"
+
+    original_prompt = clean_prompt_text(raw_prompt)
+    if len(original_prompt) < 3 or len(original_prompt) > caps.max_prompt_length:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Prompt must be between 3 and {caps.max_prompt_length} characters.",
+        )
+
+    quote_req = QuoteRequest(media_type="image", quality="standard_editing")
+    quote = quote_generation(db, user_id, quote_req)
+    if not quote.quota_available:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=QUOTA_EXCEEDED_MESSAGE,
+        )
+    if not quote.can_afford:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=quote.reason or "Insufficient credits",
+        )
+
+    profile = db.scalar(select(Profile).where(Profile.id == user_id))
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User profile not found. Call POST /api/v1/auth/sync first.",
+        )
+    storage_cap_bytes = get_per_user_storage_cap_bytes(db)
+    if profile.storage_used_bytes >= storage_cap_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Free storage cap reached. Delete old media in My Creations before generating more.",
+        )
+
+    try:
+        prepared_bytes, prepared_mime, norm_w, norm_h = prepare_uploaded_image_for_edit(
+            raw_image_bytes,
+            max_bytes=caps.max_input_bytes,
+            max_edge=caps.max_input_dimension,
+        )
+    except ProviderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    target_project = _resolve_target_project(db, user_id, project_id)
+
+    check_cf_neuron_quota(
+        db,
+        additional_neurons=CF_NEURON_COSTS["image_safety"] + CF_NEURON_COSTS["text_safety"],
+    )
+
+    try:
+        text_client = image_provider if hasattr(image_provider, "run_text_chat") else None
+        normalized_res = normalize_prompt(original_prompt, ai_client=text_client)  # type: ignore[arg-type]
+        if normalized_res.used_ai_normalization:
+            record_cf_neuron_usage(
+                db, category="translation", neurons=CF_NEURON_COSTS["translation"]
+            )
+
+        vision_verdict = enforce_uploaded_image_and_edit_safety(
+            image_bytes=prepared_bytes,
+            mime_type=prepared_mime,
+            original_prompt=normalized_res.original_prompt,
+            normalized_prompt=normalized_res.normalized_prompt,
+            vision_client=image_provider,  # type: ignore[arg-type]
+            on_vision_call=lambda: record_cf_neuron_usage(
+                db, category="image_safety", neurons=CF_NEURON_COSTS["image_safety"]
+            ),
+            on_text_safety_call=lambda: record_cf_neuron_usage(
+                db, category="text_safety", neurons=CF_NEURON_COSTS["text_safety"]
+            ),
+            on_text_chat_call=lambda: record_cf_neuron_usage(
+                db, category="translation", neurons=CF_NEURON_COSTS["translation"]
+            ),
+        )
+    except ProviderQuotaError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
+    except ProviderNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except ProviderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    job, remaining_balance, replayed = reserve_generation_credits(
+        db,
+        user_id=user_id,
+        quote_req=quote_req,
+        original_prompt=normalized_res.original_prompt,
+        idempotency_key=cleaned_key,
+        project_id=target_project.id,
+        job_type_override="image_to_image",
+    )
+
+    if not replayed:
+        try:
+            out_w, out_h = FLUX2_KLEIN_DIMENSIONS.get(aspect_ratio, (1024, 1024))
+            job.normalized_prompt = normalized_res.normalized_prompt
+            job.detected_language = normalized_res.detected_language
+            job.provider_name = caps.provider_name
+            job.model_name = caps.model_id
+            job.status = "waiting_in_queue"
+            job.settings_json = {
+                **(job.settings_json or {}),
+                "quality": "standard_editing",
+                "aspect_ratio": aspect_ratio,
+                "width": out_w,
+                "height": out_h,
+                "steps": 4,
+                "source_width": norm_w,
+                "source_height": norm_h,
+                "source_mime_type": prepared_mime,
+                "confirm_image_rights": True,
+                "contains_real_person": vision_verdict.contains_real_person,
+                "image_safety_summary": vision_verdict.summary,
+                **({"seed": seed} if seed is not None else {}),
+            }
+            job.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(job)
+        except Exception as exc:
+            db.rollback()
+            refund_failed_job(
+                db,
+                job_id=job.id,
+                user_id=user_id,
+                error_message="Failed to enqueue image editing job. Credits refunded.",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Could not enqueue image editing job. Reserved credits were refunded.",
+            ) from exc
+
+    serialized = _serialize_jobs(db, [job], storage_service)[0]
+    return (
+        GenerationCreateResponse(
+            job=serialized,
+            remaining_balance=remaining_balance,
+            replayed=replayed,
+        ),
+        not replayed,
+        prepared_bytes,
+        prepared_mime,
+    )
+
+
+def process_image_edit_generation_job(
+    job_id: uuid.UUID,
+    *,
+    session_factory: sessionmaker[Session],
+    image_provider: ImageProvider,
+    storage_service: StorageService,
+    source_image_bytes: bytes,
+    source_mime_type: str,
+) -> None:
+    """Execute a queued Image-to-Image edit via FLUX.2 klein and refund once on failure."""
+    start_monotonic = time.monotonic()
+    uploaded_path: str | None = None
+
+    with session_factory() as db:
+        try:
+            job = db.scalar(select(GenerationJob).where(GenerationJob.id == job_id))
+            if job is None or job.status not in IN_FLIGHT_STATUSES:
+                return
+
+            now = datetime.now(timezone.utc)
+            job.status = "generating"
+            job.started_at = job.started_at or now
+            job.updated_at = now
+            db.commit()
+
+            settings_dict = job.settings_json or {}
+            aspect_ratio = str(settings_dict.get("aspect_ratio") or "1:1")
+            out_w = int(settings_dict.get("width") or 1024)
+            out_h = int(settings_dict.get("height") or 1024)
+            seed_val = settings_dict.get("seed")
+            seed = int(seed_val) if isinstance(seed_val, int) else None
+
+            output = image_provider.edit_image(
+                ImageEditInput(
+                    original_prompt=job.original_prompt,
+                    normalized_prompt=job.normalized_prompt or job.original_prompt,
+                    input_image_bytes=source_image_bytes,
+                    input_mime_type=source_mime_type,
+                    aspect_ratio=aspect_ratio,
+                    width=out_w,
+                    height=out_h,
                     seed=seed,
                 )
             )

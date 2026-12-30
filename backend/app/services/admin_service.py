@@ -39,6 +39,8 @@ from app.services.credit_service import (
     _count_daily_generations,
     _dialect_write_guard,
     _get_daily_limit,
+    get_cf_neuron_limit,
+    get_cf_neuron_usage,
     refund_failed_job,
 )
 from app.services.generation_service import (
@@ -113,6 +115,8 @@ def get_admin_overview(
     daily_image_limit = _get_daily_limit(db, "image")
     daily_video_used = _count_daily_generations(db, "video", now)
     daily_video_limit = _get_daily_limit(db, "video")
+    daily_cf_neurons_used, _ = get_cf_neuron_usage(db, now=now)
+    daily_cf_neuron_limit = get_cf_neuron_limit(db)
     per_user_cap = get_per_user_storage_cap_bytes(db)
 
     img_completed, img_failed, img_avg_ms = _summarize_job_types(db, IMAGE_JOB_TYPES)
@@ -194,6 +198,8 @@ def get_admin_overview(
         daily_image_limit=daily_image_limit,
         daily_video_used=daily_video_used,
         daily_video_limit=daily_video_limit,
+        daily_cf_neurons_used=daily_cf_neurons_used,
+        daily_cf_neuron_limit=daily_cf_neuron_limit,
         video_worker_busy=video_worker_busy,
         providers=providers,
     )
@@ -412,9 +418,12 @@ def get_admin_settings(db: Session) -> AdminSettingsResponse:
             )
         )
     )
+    cf_neurons_used, _ = get_cf_neuron_usage(db)
     limits = AdminSystemLimitsOut(
         daily_image_generation_limit=_get_daily_limit(db, "image"),
         daily_video_generation_limit=_get_daily_limit(db, "video"),
+        daily_cf_neuron_limit=get_cf_neuron_limit(db),
+        daily_cf_neurons_used=cf_neurons_used,
         per_user_storage_cap_bytes=get_per_user_storage_cap_bytes(db),
     )
     return AdminSettingsResponse(
@@ -515,6 +524,19 @@ def update_admin_limits(
             setting_key="daily_video_generation_limit",
             value_json={"limit": payload.daily_video_generation_limit},
             description="App-wide daily video generation limit",
+            now=now,
+        )
+        changed = True
+
+    if (
+        "daily_cf_neuron_limit" in payload.model_fields_set
+        and payload.daily_cf_neuron_limit is not None
+    ):
+        _upsert_system_setting(
+            db,
+            setting_key="daily_cf_neuron_limit",
+            value_json={"limit": payload.daily_cf_neuron_limit},
+            description="App-wide daily Cloudflare Workers AI neuron cap (free tier 10,000/day)",
             now=now,
         )
         changed = True

@@ -107,6 +107,18 @@ DEFAULT_PRICING_SEED: list[dict] = [
 DEFAULT_SYSTEM_LIMITS: dict[str, int] = {
     "daily_image_generation_limit": 100,
     "daily_video_generation_limit": 5,
+    "daily_cf_neuron_limit": 9500,
+}
+
+# Verified Cloudflare Workers AI free-tier neuron rates (shared 10,000 neurons/day @ 00:00 UTC)
+DEFAULT_DAILY_CF_NEURON_LIMIT = 9500
+CF_NEURON_COSTS: dict[str, int] = {
+    "translation": 8,
+    "text_safety": 10,
+    "image_safety": 16,
+    "text_to_image_standard": 58,
+    "text_to_image_high_quality": 96,
+    "image_to_image_edit": 126,
 }
 
 # Used only on SQLite (which lacks row-level SELECT FOR UPDATE across connections in tests)
@@ -202,6 +214,147 @@ def apply_due_reset_to_wallet(db: Session, wallet: CreditWallet, now: datetime) 
         )
     )
     return True
+
+
+def _utc_day_key(now: datetime) -> str:
+    return _to_utc(now).strftime("%Y-%m-%d")
+
+
+def get_cf_neuron_limit(db: Session, lock: bool = False) -> int:
+    stmt = select(SystemSetting).where(
+        SystemSetting.setting_key == "daily_cf_neuron_limit"
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    row = db.scalar(stmt)
+    if row is None or not isinstance(row.value_json, dict) or "limit" not in row.value_json:
+        return DEFAULT_DAILY_CF_NEURON_LIMIT
+    return max(0, int(row.value_json["limit"]))
+
+
+def get_cf_neuron_usage(
+    db: Session,
+    now: datetime | None = None,
+    lock: bool = False,
+) -> tuple[int, dict[str, int]]:
+    current_time = _to_utc(now) if now else datetime.now(timezone.utc)
+    today_key = _utc_day_key(current_time)
+    stmt = select(SystemSetting).where(
+        SystemSetting.setting_key == "daily_cf_neurons_usage"
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    row = db.scalar(stmt)
+    if row is None or not isinstance(row.value_json, dict):
+        return 0, {}
+    if row.value_json.get("date") != today_key:
+        return 0, {}
+    used = max(0, int(row.value_json.get("neurons_used", 0)))
+    raw_breakdown = row.value_json.get("breakdown")
+    breakdown = (
+        {str(k): int(v) for k, v in raw_breakdown.items()}
+        if isinstance(raw_breakdown, dict)
+        else {}
+    )
+    return used, breakdown
+
+
+def _add_cf_neurons_in_tx(
+    db: Session,
+    *,
+    category: str,
+    neurons: int,
+    now: datetime,
+) -> int:
+    if neurons <= 0:
+        used, _ = get_cf_neuron_usage(db, now=now)
+        return used
+    today_key = _utc_day_key(now)
+    row = db.scalar(
+        select(SystemSetting)
+        .where(SystemSetting.setting_key == "daily_cf_neurons_usage")
+        .with_for_update()
+    )
+    if row is None:
+        new_used = int(neurons)
+        db.add(
+            SystemSetting(
+                setting_key="daily_cf_neurons_usage",
+                value_json={
+                    "date": today_key,
+                    "neurons_used": new_used,
+                    "breakdown": {category: int(neurons)},
+                },
+                description="Daily Cloudflare Workers AI neuron counter (including safety & translation)",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        return new_used
+
+    payload = row.value_json if isinstance(row.value_json, dict) else {}
+    if payload.get("date") != today_key:
+        current_used = 0
+        breakdown: dict[str, int] = {}
+    else:
+        current_used = max(0, int(payload.get("neurons_used", 0)))
+        raw_bd = payload.get("breakdown")
+        breakdown = {str(k): int(v) for k, v in raw_bd.items()} if isinstance(raw_bd, dict) else {}
+
+    new_used = current_used + int(neurons)
+    breakdown[category] = int(breakdown.get(category, 0)) + int(neurons)
+    row.value_json = {
+        "date": today_key,
+        "neurons_used": new_used,
+        "breakdown": breakdown,
+    }
+    row.updated_at = now
+    return new_used
+
+
+def record_cf_neuron_usage(
+    db: Session,
+    *,
+    category: str,
+    neurons: int,
+    now: datetime | None = None,
+) -> int:
+    """Persistently count Cloudflare neurons spent (even when safety blocks a request)."""
+    current_time = _to_utc(now) if now else datetime.now(timezone.utc)
+    with _dialect_write_guard(db):
+        updated = _add_cf_neurons_in_tx(
+            db, category=category, neurons=neurons, now=current_time
+        )
+        db.commit()
+        return updated
+
+
+def check_cf_neuron_quota(
+    db: Session,
+    *,
+    additional_neurons: int = 0,
+    now: datetime | None = None,
+) -> tuple[int, int]:
+    """Ensure today's Cloudflare Workers AI neuron budget is not exceeded."""
+    current_time = _to_utc(now) if now else datetime.now(timezone.utc)
+    used, _ = get_cf_neuron_usage(db, now=current_time)
+    limit = get_cf_neuron_limit(db)
+    if used + max(0, additional_neurons) > limit:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=QUOTA_EXCEEDED_MESSAGE,
+        )
+    return used, limit
+
+
+def _cf_neurons_for_quote(req: QuoteRequest) -> tuple[str, int]:
+    if req.media_type != "image":
+        return "none", 0
+    if req.quality == "standard_editing":
+        return "image_to_image_edit", CF_NEURON_COSTS["image_to_image_edit"]
+    if req.quality == "high_quality":
+        return "text_to_image_high_quality", CF_NEURON_COSTS["text_to_image_high_quality"]
+    return "text_to_image_standard", CF_NEURON_COSTS["text_to_image_standard"]
 
 
 def _get_daily_limit(db: Session, media_type: str, lock: bool = False) -> int:
@@ -301,6 +454,8 @@ def get_credit_balances(
     video_limit = _get_daily_limit(db, "video")
     image_used = _count_daily_generations(db, "image", current_time)
     video_used = _count_daily_generations(db, "video", current_time)
+    cf_used, _ = get_cf_neuron_usage(db, now=current_time)
+    cf_limit = get_cf_neuron_limit(db)
 
     return CreditsBalanceResponse(
         video=WalletOut.model_validate(wallets["video"]),
@@ -310,6 +465,8 @@ def get_credit_balances(
             image_limit=image_limit,
             video_used=video_used,
             video_limit=video_limit,
+            cf_neurons_used=cf_used,
+            cf_neurons_limit=cf_limit,
         ),
     )
 
@@ -392,8 +549,13 @@ def quote_generation(
         else balances.app_daily_usage.image_limit
     )
 
+    cf_used = balances.app_daily_usage.cf_neurons_used
+    cf_limit = balances.app_daily_usage.cf_neurons_limit
+    _, needed_neurons = _cf_neurons_for_quote(req)
+
     can_afford = wallet.balance >= pricing.credit_cost
-    quota_available = daily_used < daily_limit
+    neuron_quota_ok = (req.media_type != "image") or (cf_used + needed_neurons <= cf_limit)
+    quota_available = (daily_used < daily_limit) and neuron_quota_ok
 
     reason: str | None = None
     if not quota_available:
@@ -412,6 +574,8 @@ def quote_generation(
         reason=reason,
         daily_used=daily_used,
         daily_limit=daily_limit,
+        cf_neurons_used=cf_used,
+        cf_neurons_limit=cf_limit,
     )
 
 
@@ -474,6 +638,16 @@ def reserve_generation_credits(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=QUOTA_EXCEEDED_MESSAGE,
             )
+
+        neuron_category, gen_neurons = _cf_neurons_for_quote(quote_req)
+        if wallet_type == "image" and gen_neurons > 0:
+            cf_limit = get_cf_neuron_limit(db, lock=True)
+            cf_used, _ = get_cf_neuron_usage(db, now=current_time, lock=True)
+            if cf_used + gen_neurons > cf_limit:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=QUOTA_EXCEEDED_MESSAGE,
+                )
 
         # Lock user's specific wallet row
         wallet = db.scalar(
@@ -554,6 +728,13 @@ def reserve_generation_credits(
                     created_at=current_time,
                 )
             )
+            if wallet_type == "image" and gen_neurons > 0:
+                _add_cf_neurons_in_tx(
+                    db,
+                    category=neuron_category,
+                    neurons=gen_neurons,
+                    now=current_time,
+                )
             db.commit()
             db.refresh(job)
             return job, wallet.balance, False

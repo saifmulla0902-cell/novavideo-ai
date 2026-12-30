@@ -1,11 +1,15 @@
 from dataclasses import dataclass
 from functools import lru_cache
+import logging
+import time
 import uuid
 
+import httpx
 import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import PyJWKClient
+from jwt.exceptions import PyJWKClientConnectionError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -13,6 +17,7 @@ from app.core.config import Settings, get_settings
 from app.db.models import UserRole
 from app.db.session import get_db
 
+logger = logging.getLogger(__name__)
 bearer_scheme = HTTPBearer(auto_error=False)
 ALLOWED_JWT_ALGS = {"ES256", "RS256", "HS256"}
 
@@ -26,9 +31,43 @@ class AuthenticatedUser:
     auth_provider: str
 
 
+class _HttpxPyJWKClient(PyJWKClient):
+    """Fetch Supabase JWKS via httpx (certifi TLS + explicit User-Agent) instead of urllib."""
+
+    def fetch_data(self) -> dict:
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "novavideo-ai-backend/1.0",
+            **self.headers,
+        }
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                response = client.get(self.uri, headers=headers)
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise PyJWKClientConnectionError(
+                f'Fail to fetch JWKS from "{self.uri}": {exc}'
+            ) from exc
+
+        jwk_set = self._as_jwk_set_payload(payload)
+        if self.jwk_set_cache is not None:
+            self.jwk_set_cache.put(jwk_set)
+        self._last_successful_fetch = time.monotonic()
+        return jwk_set
+
+
 @lru_cache(maxsize=4)
-def _get_jwks_client(jwks_url: str) -> PyJWKClient:
-    return PyJWKClient(jwks_url, cache_jwk_set=True, lifespan=3600)
+def _get_jwks_client(jwks_url: str, publishable_key: str = "") -> PyJWKClient:
+    headers = {"apikey": publishable_key} if publishable_key else {}
+    return _HttpxPyJWKClient(
+        jwks_url,
+        cache_jwk_set=True,
+        lifespan=300,
+        cooldown_duration=0,
+        timeout=15.0,
+        headers=headers,
+    )
 
 
 def decode_supabase_jwt(token: str, settings: Settings) -> dict:
@@ -63,13 +102,24 @@ def decode_supabase_jwt(token: str, settings: Settings) -> dict:
                 detail="Supabase URL must be configured for JWKS JWT verification.",
             )
         jwks_url = f"{supabase_url}/auth/v1/.well-known/jwks.json"
+        pub_key = settings.effective_supabase_publishable_key or ""
         try:
-            signing_key = _get_jwks_client(jwks_url).get_signing_key_from_jwt(token)
+            signing_key = _get_jwks_client(jwks_url, pub_key).get_signing_key_from_jwt(token)
             key = signing_key.key
+        except PyJWKClientConnectionError as exc:
+            logger.warning("Supabase JWKS unreachable at %s: %s", jwks_url, exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Could not reach Supabase Auth signing keys (JWKS). "
+                    "Check internet connection or ensure the Supabase project is active."
+                ),
+            ) from exc
         except jwt.PyJWTError as exc:
+            logger.warning("JWKS signing key lookup failed for alg=%s: %s", alg, exc)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Unable to verify token signing key.",
+                detail="Unable to verify token signing key. Please log out and sign in again.",
             ) from exc
     else:
         if not settings.SUPABASE_JWT_SECRET or not settings.SUPABASE_JWT_SECRET.strip():

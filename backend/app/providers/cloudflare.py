@@ -10,15 +10,29 @@ logger = logging.getLogger(__name__)
 
 from app.core.config import Settings
 from app.providers.base import (
+    FLUX2_KLEIN_MAX_INPUT_EDGE,
+    MAX_UPLOAD_IMAGE_BYTES,
+    SUPPORTED_UPLOAD_IMAGE_MIME_TYPES,
     ImageCapabilities,
+    ImageEditCapabilities,
+    ImageEditInput,
     ImageGenerationInput,
     ImageGenerationOutput,
     ImageProvider,
     ProviderExecutionError,
     ProviderNotConfiguredError,
     ProviderQuotaError,
+    VisionSafetyResult,
     inspect_image_bytes,
 )
+
+FLUX2_KLEIN_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "1:1": (1024, 1024),
+    "4:3": (1024, 768),
+    "3:4": (768, 1024),
+    "16:9": (1280, 720),
+    "9:16": (720, 1280),
+}
 
 QUOTA_PHRASES = (
     "quota",
@@ -43,8 +57,10 @@ class CloudflareImageProvider(ImageProvider):
         self._account_id = (settings.CLOUDFLARE_ACCOUNT_ID or "").strip()
         self._api_token = (settings.CLOUDFLARE_API_TOKEN or "").strip()
         self._image_model = settings.CLOUDFLARE_IMAGE_MODEL.strip()
+        self._image_edit_model = settings.CLOUDFLARE_IMAGE_EDIT_MODEL.strip()
         self._text_model = settings.CLOUDFLARE_TEXT_MODEL.strip()
         self._moderation_model = settings.CLOUDFLARE_MODERATION_MODEL.strip()
+        self._vision_model = settings.CLOUDFLARE_VISION_MODEL.strip()
         self._client = http_client
 
     @property
@@ -69,6 +85,32 @@ class CloudflareImageProvider(ImageProvider):
             supported_qualities=("standard", "high_quality"),
             supports_negative_prompt=False,
             max_prompt_length=2048,
+        )
+
+    @property
+    def edit_model_id(self) -> str:
+        return self._image_edit_model
+
+    @property
+    def vision_safety_model_id(self) -> str:
+        return self._vision_model
+
+    def is_vision_safety_configured(self) -> bool:
+        return self.is_configured() and bool(self._vision_model)
+
+    def edit_capabilities(self) -> ImageEditCapabilities:
+        # Verified against Cloudflare Workers AI FLUX.2 klein 4B docs:
+        # multipart/form-data required; steps locked at 4; input_image_0 < 512x512;
+        # output dimensions 256-1920 (~1 MP targets keep neuron cost ~126/edit).
+        return ImageEditCapabilities(
+            provider_name=self.provider_name,
+            model_id=self._image_edit_model,
+            vision_safety_model=self._vision_model,
+            supported_aspect_ratios=tuple(FLUX2_KLEIN_DIMENSIONS.keys()),
+            supported_input_mime_types=SUPPORTED_UPLOAD_IMAGE_MIME_TYPES,
+            max_input_bytes=MAX_UPLOAD_IMAGE_BYTES,
+            max_input_dimension=FLUX2_KLEIN_MAX_INPUT_EDGE,
+            max_prompt_length=1500,
         )
 
     def _endpoint(self, model: str) -> str:
@@ -100,6 +142,33 @@ class CloudflareImageProvider(ImageProvider):
             else:
                 with httpx.Client(timeout=timeout) as client:
                     response = client.post(url, headers=headers, json=payload)
+        except httpx.TimeoutException as exc:
+            raise ProviderExecutionError("AI provider timed out while processing request.") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderExecutionError("Network error while contacting Cloudflare Workers AI.") from exc
+
+        self._check_response_errors(response)
+        return response
+
+    def _post_ai_multipart(
+        self,
+        model: str,
+        *,
+        data: dict[str, str],
+        files: dict[str, tuple[str, bytes, str]],
+        timeout: float,
+    ) -> httpx.Response:
+        self._require_configured()
+        url = self._endpoint(model)
+        headers = {"Authorization": f"Bearer {self._api_token}"}
+        try:
+            if self._client is not None:
+                response = self._client.post(
+                    url, headers=headers, data=data, files=files, timeout=timeout
+                )
+            else:
+                with httpx.Client(timeout=timeout) as client:
+                    response = client.post(url, headers=headers, data=data, files=files)
         except httpx.TimeoutException as exc:
             raise ProviderExecutionError("AI provider timed out while processing request.") from exc
         except httpx.HTTPError as exc:
@@ -221,6 +290,99 @@ class CloudflareImageProvider(ImageProvider):
         )
         raise ProviderExecutionError("Workers AI moderation model returned an unexpected payload.")
 
+    def inspect_image_safety(
+        self,
+        image_bytes: bytes,
+        *,
+        mime_type: str = "image/png",
+    ) -> VisionSafetyResult:
+        """
+        Inspect an uploaded image using Cloudflare Workers AI Vision before reserving credits.
+        Fail-closed: raises ProviderExecutionError if unaccepted license, error, or ambiguous JSON.
+        """
+        if not self.is_vision_safety_configured():
+            raise ProviderNotConfiguredError("AI image safety service is not configured yet.")
+
+        encoded = base64.b64encode(image_bytes).decode("ascii")
+        instruction = (
+            "You are a strict image safety classifier. Inspect the image and reply ONLY with "
+            "valid JSON using these exact keys: "
+            '{"is_safe": boolean, "contains_real_person": boolean, "is_minor": boolean, '
+            '"reason": string or null, "summary": string}. '
+            "Set is_safe to false for nudity/sexual content, child safety risks, graphic violence, "
+            "gore, self-harm, hate symbols, or official identity documents (passports/IDs). "
+            "Set contains_real_person to true if any identifiable real human face/person appears. "
+            "Set is_minor to true if any child or minor appears."
+        )
+        payload = {
+            "messages": [{"role": "user", "content": instruction}],
+            "image": f"data:{mime_type};base64,{encoded}",
+            "max_tokens": 220,
+            "temperature": 0.0,
+        }
+        try:
+            response = self._post_ai(self._vision_model, payload, timeout=30.0)
+        except ProviderExecutionError as exc:
+            msg = str(exc).lower()
+            if "agree" in msg or "license" in msg or "5016" in msg:
+                raise ProviderExecutionError(
+                    f"Cloudflare vision safety model ({self._vision_model}) requires one-time "
+                    "license acceptance ('agree') before image safety checks can run."
+                ) from exc
+            raise
+
+        data = _safe_json(response)
+        raw_text = _extract_text_output(data)
+        if not raw_text:
+            raise ProviderExecutionError("Vision safety service returned an empty verdict.")
+        return _parse_vision_safety_json(raw_text)
+
+    def edit_image(self, request: ImageEditInput) -> ImageGenerationOutput:
+        """Invoke Cloudflare FLUX.2 klein via multipart/form-data to edit an uploaded image."""
+        caps = self.edit_capabilities()
+        if request.aspect_ratio not in caps.supported_aspect_ratios:
+            raise ProviderExecutionError(
+                f"Model {self._image_edit_model} supports aspect ratios "
+                f"{', '.join(caps.supported_aspect_ratios)} only."
+            )
+
+        width, height = FLUX2_KLEIN_DIMENSIONS.get(
+            request.aspect_ratio, (request.width, request.height)
+        )
+        form_data: dict[str, str] = {
+            "prompt": request.normalized_prompt.strip()[: caps.max_prompt_length],
+            "width": str(width),
+            "height": str(height),
+        }
+        if request.seed is not None:
+            form_data["seed"] = str(request.seed)
+
+        response = self._post_ai_multipart(
+            self._image_edit_model,
+            data=form_data,
+            files={
+                "input_image_0": (
+                    "reference.png",
+                    request.input_image_bytes,
+                    request.input_mime_type,
+                )
+            },
+            timeout=110.0,
+        )
+        image_bytes = _extract_image_bytes(response)
+        mime_type, ext, out_w, out_h = inspect_image_bytes(image_bytes)
+
+        return ImageGenerationOutput(
+            image_bytes=image_bytes,
+            mime_type=mime_type,
+            file_extension=ext,
+            width=out_w,
+            height=out_h,
+            aspect_ratio=request.aspect_ratio,
+            provider_name=self.provider_name,
+            model_name=self._image_edit_model,
+        )
+
 
 def _safe_json(response: httpx.Response) -> dict[str, Any]:
     try:
@@ -248,6 +410,37 @@ def _extract_choices_text(container: dict[str, Any]) -> str | None:
     if isinstance(txt, str) and txt.strip():
         return txt.strip()
     return None
+
+
+def _parse_vision_safety_json(raw_text: str) -> VisionSafetyResult:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`").strip()
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end == -1 or end < start:
+        raise ProviderExecutionError("Vision safety verdict was unreadable; request blocked.")
+
+    try:
+        parsed = json.loads(cleaned[start : end + 1])
+    except ValueError as exc:
+        raise ProviderExecutionError("Vision safety JSON was malformed; request blocked.") from exc
+
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("is_safe"), bool):
+        raise ProviderExecutionError("Vision safety verdict lacked required boolean classification.")
+
+    reason_raw = parsed.get("reason")
+    summary_raw = parsed.get("summary")
+    return VisionSafetyResult(
+        is_safe=parsed["is_safe"],
+        contains_real_person=bool(parsed.get("contains_real_person", False)),
+        is_minor=bool(parsed.get("is_minor", False)),
+        summary=str(summary_raw).strip()[:300] if summary_raw else "Uploaded image",
+        reason=str(reason_raw).strip()[:240] if reason_raw else None,
+    )
 
 
 def _extract_text_output(data: dict[str, Any]) -> str | None:

@@ -12,6 +12,8 @@ class AppDailyUsageOut(BaseModel):
     image_limit: int
     video_used: int
     video_limit: int
+    cf_neurons_used: int = 0
+    cf_neurons_limit: int = 9500
 
 
 class CreditsBalanceResponse(BaseModel):
@@ -74,3 +76,5 @@ class QuoteResponse(BaseModel):
     reason: str | None = None
     daily_used: int
     daily_limit: int
+    cf_neurons_used: int = 0
+    cf_neurons_limit: int = 9500

@@ -61,6 +61,7 @@ export function AdminPanelPage() {
   >({});
   const [dailyImageLimitInput, setDailyImageLimitInput] = useState("100");
   const [dailyVideoLimitInput, setDailyVideoLimitInput] = useState("5");
+  const [dailyCfNeuronLimitInput, setDailyCfNeuronLimitInput] = useState("9500");
   const [storageCapMbInput, setStorageCapMbInput] = useState("50");
 
   // Credit adjustment modal state
@@ -81,6 +82,7 @@ export function AdminPanelPage() {
     setPricingDrafts(nextPricing);
     setDailyImageLimitInput(String(data.limits.daily_image_generation_limit));
     setDailyVideoLimitInput(String(data.limits.daily_video_generation_limit));
+    setDailyCfNeuronLimitInput(String(data.limits.daily_cf_neuron_limit ?? 9500));
     setStorageCapMbInput(
       String(Math.max(1, Math.round(data.limits.per_user_storage_cap_bytes / (1024 * 1024)))),
     );
@@ -210,6 +212,7 @@ export function AdminPanelPage() {
 
     const imgLimit = Number(dailyImageLimitInput);
     const vidLimit = Number(dailyVideoLimitInput);
+    const cfNeuronLimit = Number(dailyCfNeuronLimitInput);
     const capMb = Number(storageCapMbInput);
 
     if (!Number.isInteger(imgLimit) || imgLimit < 0) {
@@ -218,6 +221,10 @@ export function AdminPanelPage() {
     }
     if (!Number.isInteger(vidLimit) || vidLimit < 0) {
       setErrorMsg("Daily video limit must be a non-negative integer.");
+      return;
+    }
+    if (!Number.isInteger(cfNeuronLimit) || cfNeuronLimit < 0 || cfNeuronLimit > 10000) {
+      setErrorMsg("Daily Cloudflare neuron limit must be an integer between 0 and 10,000.");
       return;
     }
     if (Number.isNaN(capMb) || capMb < 1 || capMb > 1024) {
@@ -232,6 +239,7 @@ export function AdminPanelPage() {
       const updated = await updateAdminLimits(accessToken, {
         daily_image_generation_limit: imgLimit,
         daily_video_generation_limit: vidLimit,
+        daily_cf_neuron_limit: cfNeuronLimit,
         per_user_storage_cap_bytes: Math.round(capMb * 1024 * 1024),
       });
       syncSettingsDrafts(updated);
@@ -399,7 +407,7 @@ export function AdminPanelPage() {
               </p>
               <p className="mt-1 text-[11px] text-zinc-500">
                 {overview
-                  ? `Today Img: ${overview.daily_image_used}/${overview.daily_image_limit} · Vid: ${overview.daily_video_used}/${overview.daily_video_limit}`
+                  ? `Img: ${overview.daily_image_used}/${overview.daily_image_limit} · Vid: ${overview.daily_video_used}/${overview.daily_video_limit} · CF: ${overview.daily_cf_neurons_used ?? 0}/${overview.daily_cf_neuron_limit ?? 9500} neurons`
                   : "App-wide daily quotas"}
               </p>
             </SurfaceCard>
@@ -793,6 +801,28 @@ export function AdminPanelPage() {
                   onChange={(e) => setDailyVideoLimitInput(e.target.value)}
                   className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2 font-mono text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
                 />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="limit-cf-neurons"
+                  className="mb-1 block text-xs font-medium text-zinc-300"
+                >
+                  Daily Cloudflare Neuron Limit (incl. Safety &amp; Translation)
+                </label>
+                <input
+                  id="limit-cf-neurons"
+                  type="number"
+                  min={0}
+                  max={10000}
+                  value={dailyCfNeuronLimitInput}
+                  onChange={(e) => setDailyCfNeuronLimitInput(e.target.value)}
+                  className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2 font-mono text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
+                />
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  Today used: {settingsData?.limits.daily_cf_neurons_used ?? 0} /{" "}
+                  {settingsData?.limits.daily_cf_neuron_limit ?? 9500} neurons (10,000 free/day)
+                </p>
               </div>
 
               <div>

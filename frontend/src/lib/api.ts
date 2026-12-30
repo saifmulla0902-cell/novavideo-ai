@@ -61,6 +61,8 @@ export interface AppDailyUsageOut {
   image_limit: number;
   video_used: number;
   video_limit: number;
+  cf_neurons_used?: number;
+  cf_neurons_limit?: number;
 }
 
 export interface CreditsBalanceResponse {
@@ -119,6 +121,8 @@ export interface QuoteResponse {
   reason: string | null;
   daily_used: number;
   daily_limit: number;
+  cf_neurons_used?: number;
+  cf_neurons_limit?: number;
 }
 
 export const API_BASE_URL =
@@ -253,6 +257,24 @@ export interface ImageCapabilitiesResponse {
   storage_cap_bytes: number;
 }
 
+export interface ImageEditCapabilitiesResponse {
+  provider_name: string;
+  model_id: string;
+  vision_safety_model: string;
+  is_configured: boolean;
+  provider_message: string;
+  supported_aspect_ratios: string[];
+  supported_input_mime_types: string[];
+  max_input_bytes: number;
+  max_input_dimension: number;
+  max_prompt_length: number;
+  credit_cost: number;
+  cf_neurons_used: number;
+  cf_neurons_limit: number;
+  storage_used_bytes: number;
+  storage_cap_bytes: number;
+}
+
 export interface MediaAssetOut {
   id: string;
   job_id: string | null;
@@ -362,6 +384,55 @@ export async function fetchImageCapabilities(
     throw new Error(await parseErrorMessage(res));
   }
   return (await res.json()) as ImageCapabilitiesResponse;
+}
+
+export async function fetchImageEditCapabilities(
+  accessToken: string,
+): Promise<ImageEditCapabilitiesResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/generations/image-edit/capabilities`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as ImageEditCapabilitiesResponse;
+}
+
+export async function createImageEditGeneration(
+  accessToken: string,
+  payload: {
+    imageFile: File;
+    prompt: string;
+    aspect_ratio: string;
+    confirm_image_rights: boolean;
+    project_id?: string | null;
+  },
+  idempotencyKey: string,
+): Promise<GenerationCreateResponse> {
+  const form = new FormData();
+  form.append("image", payload.imageFile);
+  form.append("prompt", payload.prompt);
+  form.append("aspect_ratio", payload.aspect_ratio);
+  form.append("confirm_image_rights", payload.confirm_image_rights ? "true" : "false");
+  if (payload.project_id) {
+    form.append("project_id", payload.project_id);
+  }
+
+  const res = await fetch(`${API_BASE_URL}/api/v1/generations/image-edit`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: form,
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as GenerationCreateResponse;
 }
 
 export async function analyzePromptText(

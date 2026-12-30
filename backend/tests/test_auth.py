@@ -12,7 +12,7 @@ from sqlalchemy.pool import StaticPool
 from app.core.config import Settings, get_settings
 from app.core.security import AuthenticatedUser, require_admin
 from app.db.base import Base
-from app.db.models import CreditLedger, CreditWallet, UserRole
+from app.db.models import CreditLedger, CreditWallet, Profile, UserRole
 from app.db.session import get_db
 from app.main import create_app
 
@@ -185,8 +185,10 @@ def test_returning_login_does_not_reset_wallets(test_ctx) -> None:
     assert first.status_code == 200
     initial_reset_at = first.json()["wallets"]["video"]["next_reset_at"]
 
-    # Simulate spent credits before returning login
+    # Simulate spent credits and an earlier login timestamp before returning login
+    earlier_login = datetime.now(timezone.utc) - timedelta(hours=3)
     with SessionLocal() as db:
+        profile = db.scalar(select(Profile).where(Profile.id == user_a))
         video_wallet = db.scalar(
             select(CreditWallet).where(
                 CreditWallet.user_id == user_a, CreditWallet.wallet_type == "video"
@@ -197,7 +199,8 @@ def test_returning_login_does_not_reset_wallets(test_ctx) -> None:
                 CreditWallet.user_id == user_a, CreditWallet.wallet_type == "image"
             )
         )
-        assert video_wallet is not None and image_wallet is not None
+        assert profile is not None and video_wallet is not None and image_wallet is not None
+        profile.last_login_at = earlier_login
         video_wallet.balance = 10
         image_wallet.balance = 5
         db.commit()
@@ -221,6 +224,8 @@ def test_returning_login_does_not_reset_wallets(test_ctx) -> None:
     assert payload["wallets"]["video"]["next_reset_at"] == initial_reset_at
     assert payload["profile"]["full_name"] == "Alice Updated"
     assert payload["profile"]["avatar_url"] == "https://lh3.googleusercontent.com/alice-new.png"
+    updated_login = datetime.fromisoformat(payload["profile"]["last_login_at"])
+    assert updated_login > earlier_login
 
 
 def test_user_a_cannot_impersonate_or_read_user_b_data(test_ctx) -> None:
@@ -295,3 +300,36 @@ def test_admin_role_enforced_from_database(test_ctx) -> None:
     )
     assert allowed.status_code == 200
     assert allowed.json() == {"ok": True}
+
+
+def test_jwks_connection_error_surfaces_503(monkeypatch) -> None:
+    import httpx
+    from app.core.security import _get_jwks_client, decode_supabase_jwt
+    from fastapi import HTTPException
+
+    _get_jwks_client.cache_clear()
+    es_like_token = (
+        jwt.encode(
+            {"sub": str(uuid.uuid4()), "aud": "authenticated", "email": "es@example.com"},
+            TEST_JWT_SECRET,
+            algorithm="HS256",
+        )
+    )
+    # Build an unverified ES256 header token to exercise the ES256 JWKS lookup path cleanly
+    import base64, json
+    hdr = base64.urlsafe_b64encode(json.dumps({"alg": "ES256", "kid": "test-kid"}).encode()).rstrip(b"=").decode()
+    fake_es_token = f"{hdr}.{es_like_token.split('.')[1]}.sig"
+
+    def fail_get(*_args, **_kwargs):
+        raise httpx.ConnectError("Simulated network block")
+
+    monkeypatch.setattr(httpx.Client, "get", fail_get)
+    settings = Settings(
+        _env_file=None,
+        SUPABASE_URL="https://unreachable.supabase.co",
+        SUPABASE_PUBLISHABLE_KEY="sb_pub_test",
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        decode_supabase_jwt(fake_es_token, settings)
+    assert exc_info.value.status_code == 503
+    _get_jwks_client.cache_clear()

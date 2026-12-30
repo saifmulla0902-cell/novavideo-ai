@@ -10,28 +10,27 @@ import {
   Globe,
   Image,
   RefreshCw,
+  ShieldCheck,
   Sparkles,
   Upload,
+  X,
 } from "lucide-react";
-import {
-  ComingSoonBadge,
-  DisabledActionButton,
-  EmptyStateCard,
-  PageHeader,
-  SurfaceCard,
-} from "../components/ui";
+import { EmptyStateCard, PageHeader, SurfaceCard } from "../components/ui";
 import { GenerationProgressPanel } from "../components/GenerationProgressPanel";
 import { useAuth } from "../context/AuthContext";
 import {
   analyzePromptText,
+  createImageEditGeneration,
   createImageGeneration,
   fetchGenerationsHistory,
   fetchGenerationQuote,
   fetchGenerationStatus,
   fetchImageCapabilities,
+  fetchImageEditCapabilities,
   fetchMediaDownloadUrl,
   type GenerationJobOut,
   type ImageCapabilitiesResponse,
+  type ImageEditCapabilitiesResponse,
   type PromptAnalysisResponse,
   type QuoteResponse,
 } from "../lib/api";
@@ -64,6 +63,12 @@ export function ImageStudioPage() {
   const [idempotencyKey, setIdempotencyKey] = useState(() => generateIdempotencyKey());
 
   const [capabilities, setCapabilities] = useState<ImageCapabilitiesResponse | null>(null);
+  const [editCapabilities, setEditCapabilities] = useState<ImageEditCapabilitiesResponse | null>(null);
+  const [editAspectRatio, setEditAspectRatio] = useState("1:1");
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadPreviewUrl, setUploadPreviewUrl] = useState<string | null>(null);
+  const [confirmImageRights, setConfirmImageRights] = useState(false);
+
   const [quote, setQuote] = useState<QuoteResponse | null>(null);
   const [analysis, setAnalysis] = useState<PromptAnalysisResponse | null>(null);
   const [analyzingPrompt, setAnalyzingPrompt] = useState(false);
@@ -77,15 +82,25 @@ export function ImageStudioPage() {
 
   const accessToken = session?.access_token;
 
+  useEffect(() => {
+    return () => {
+      if (uploadPreviewUrl) {
+        URL.revokeObjectURL(uploadPreviewUrl);
+      }
+    };
+  }, [uploadPreviewUrl]);
+
   const loadCapabilitiesAndResume = useCallback(async () => {
     if (!accessToken) return;
     try {
-      const [caps, latestHistory, projectRes] = await Promise.all([
+      const [caps, editCaps, latestHistory, projectRes] = await Promise.all([
         fetchImageCapabilities(accessToken),
+        fetchImageEditCapabilities(accessToken),
         fetchGenerationsHistory(accessToken, { media_type: "image", limit: 1 }),
         fetchProjects(accessToken),
       ]);
       setCapabilities(caps);
+      setEditCapabilities(editCaps);
       setProjects(projectRes.items);
       setSelectedProjectId((prev) => {
         if (prev && projectRes.items.some((p) => p.id === prev)) return prev;
@@ -95,6 +110,13 @@ export function ImageStudioPage() {
       });
       if (caps.supported_aspect_ratios.length > 0) {
         setAspectRatio(caps.supported_aspect_ratios[0]);
+      }
+      if (editCaps.supported_aspect_ratios.length > 0) {
+        setEditAspectRatio((prev) =>
+          editCaps.supported_aspect_ratios.includes(prev)
+            ? prev
+            : editCaps.supported_aspect_ratios[0],
+        );
       }
       if (latestHistory.items.length > 0) {
         const latest = latestHistory.items[0];
@@ -112,13 +134,13 @@ export function ImageStudioPage() {
     try {
       const res = await fetchGenerationQuote(accessToken, {
         media_type: "image",
-        quality,
+        quality: mode === "i2i" ? "standard_editing" : quality,
       });
       setQuote(res);
     } catch {
       // Errors surfaced elsewhere when submitting
     }
-  }, [accessToken, quality]);
+  }, [accessToken, mode, quality]);
 
   useEffect(() => {
     void loadCapabilitiesAndResume();
@@ -169,10 +191,75 @@ export function ImageStudioPage() {
     }
   };
 
+  const handleFileSelected = (file: File | null) => {
+    setErrorMsg(null);
+    if (!file) {
+      if (uploadPreviewUrl) URL.revokeObjectURL(uploadPreviewUrl);
+      setUploadFile(null);
+      setUploadPreviewUrl(null);
+      return;
+    }
+
+    const allowedTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
+    if (!allowedTypes.has(file.type)) {
+      setErrorMsg("Unsupported file type. Please upload a PNG, JPEG, or WebP image.");
+      return;
+    }
+    const maxBytes = editCapabilities?.max_input_bytes ?? 10 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      setErrorMsg("Uploaded image exceeds the 10 MB size limit.");
+      return;
+    }
+
+    if (uploadPreviewUrl) URL.revokeObjectURL(uploadPreviewUrl);
+    setUploadFile(file);
+    setUploadPreviewUrl(URL.createObjectURL(file));
+    setIdempotencyKey(generateIdempotencyKey());
+  };
+
   const handleGenerate = async () => {
-    if (!accessToken || mode !== "t2i") return;
+    if (!accessToken) return;
     if (prompt.trim().length < 3) {
       setErrorMsg("Prompt must be at least 3 characters long.");
+      return;
+    }
+
+    if (mode === "i2i") {
+      if (!uploadFile) {
+        setErrorMsg("Please upload a source PNG, JPEG, or WebP image to edit.");
+        return;
+      }
+      if (!confirmImageRights) {
+        setErrorMsg(
+          "Please confirm you have permission to use this image and will not create misleading content of real people.",
+        );
+        return;
+      }
+
+      setSubmitting(true);
+      setErrorMsg(null);
+      try {
+        const created = await createImageEditGeneration(
+          accessToken,
+          {
+            imageFile: uploadFile,
+            prompt: prompt.trim(),
+            aspect_ratio: editAspectRatio,
+            confirm_image_rights: confirmImageRights,
+            project_id: selectedProjectId || userState?.default_project?.id || null,
+          },
+          idempotencyKey,
+        );
+        setActiveJob(created.job);
+        await refreshUserState();
+        await loadQuote();
+        await loadCapabilitiesAndResume();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : "Failed to start image editing.");
+        setIdempotencyKey(generateIdempotencyKey());
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
 
@@ -192,6 +279,7 @@ export function ImageStudioPage() {
       setActiveJob(created.job);
       await refreshUserState();
       await loadQuote();
+      await loadCapabilitiesAndResume();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to start image generation.");
       setIdempotencyKey(generateIdempotencyKey());
@@ -220,12 +308,14 @@ export function ImageStudioPage() {
   };
 
   const imageWallet = userState?.wallets.image;
-  const providerReady = capabilities?.is_configured ?? false;
+  const activeCaps = mode === "i2i" ? editCapabilities : capabilities;
+  const providerReady = activeCaps?.is_configured ?? false;
   const disableSubmit =
     submitting ||
     isJobInFlight ||
     !providerReady ||
     prompt.trim().length < 3 ||
+    (mode === "i2i" && (!uploadFile || !confirmImageRights)) ||
     (quote ? !quote.can_afford || !quote.quota_available : false);
 
   return (
@@ -233,7 +323,7 @@ export function ImageStudioPage() {
       <PageHeader
         eyebrow="Studio"
         title="Image Studio"
-        description="Generate AI images using Cloudflare Workers AI FLUX.1 schnell with multilingual prompts and private cloud saving."
+        description="Generate AI images with FLUX.1 schnell or edit uploaded photos with FLUX.2 klein on Cloudflare Workers AI with multilingual prompts, safety filtering, and private cloud saving."
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900/90 px-3 py-1 text-xs text-zinc-200">
@@ -261,30 +351,31 @@ export function ImageStudioPage() {
         </button>
         <button
           type="button"
-          onClick={() => setMode("i2i")}
+          onClick={() => {
+            setMode("i2i");
+            setErrorMsg(null);
+            setIdempotencyKey(generateIdempotencyKey());
+          }}
           className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-medium transition sm:text-sm ${
             mode === "i2i"
               ? "bg-zinc-800 text-zinc-50 shadow-xs"
               : "text-zinc-400 hover:text-zinc-100"
           }`}
         >
-          <Upload className="h-4 w-4" />
-          <span>Image-to-Image</span>
-          <span className="rounded-full border border-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-400">
-            Soon
-          </span>
+          <Upload className="h-4 w-4 text-indigo-400" />
+          <span>Image-to-Image Editing</span>
         </button>
       </div>
 
-      {capabilities && !capabilities.is_configured && (
+      {activeCaps && !activeCaps.is_configured && (
         <div className="flex items-start gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-200">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
           <div>
-            <p className="font-semibold">{capabilities.provider_message}</p>
+            <p className="font-semibold">{activeCaps.provider_message}</p>
             <p className="mt-1 text-amber-200/80">
               Add your free Cloudflare Account ID and Workers AI API Token to{" "}
               <code className="font-mono">backend/.env</code> and restart the backend server to
-              generate live images.
+              generate or edit live images.
             </p>
           </div>
         </div>
@@ -304,68 +395,117 @@ export function ImageStudioPage() {
             <h2 className="text-sm font-semibold text-zinc-100">
               {mode === "t2i" ? "Text-to-Image Controls" : "Image-to-Image Editing"}
             </h2>
-            {mode === "i2i" ? (
-              <ComingSoonBadge label="Phase 7 · Coming soon" />
-            ) : (
-              <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-                {capabilities?.model_id || "@cf/black-forest-labs/flux-1-schnell"}
-              </span>
-            )}
+            <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+              {mode === "i2i"
+                ? editCapabilities?.model_id || "@cf/black-forest-labs/flux-2-klein-4b"
+                : capabilities?.model_id || "@cf/black-forest-labs/flux-1-schnell"}
+            </span>
           </div>
 
-          {mode === "i2i" ? (
-            <div className="space-y-4">
-              <div className="flex cursor-not-allowed flex-col items-center justify-center rounded-xl border border-dashed border-zinc-800 bg-zinc-950/60 px-4 py-8 text-center opacity-75">
-                <Upload className="h-5 w-5 text-zinc-500" />
-                <p className="mt-2 text-xs text-zinc-300">
-                  Image editing with FLUX.2 klein launches in Phase 7
-                </p>
-                <div className="mt-2">
-                  <ComingSoonBadge label="Coming soon" />
-                </div>
-              </div>
-              <DisabledActionButton
-                label="Apply AI Edit (Phase 7)"
-                icon={Sparkles}
-                variant="primary"
-                fullWidth
-              />
-            </div>
-          ) : (
-            <>
-              <div>
-                <div className="mb-1.5 flex items-center justify-between">
-                  <label htmlFor="image-prompt" className="text-xs font-medium text-zinc-300">
-                    Prompt Input
-                  </label>
+          {mode === "i2i" && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-300">
+                  Reference Image (PNG, JPEG, WebP · max 10 MB)
+                </span>
+                {uploadFile && (
                   <button
                     type="button"
-                    disabled={analyzingPrompt || prompt.trim().length < 3}
-                    onClick={() => void handleAnalyzePrompt()}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 hover:text-indigo-300 disabled:cursor-not-allowed disabled:opacity-40"
+                    onClick={() => handleFileSelected(null)}
+                    className="inline-flex items-center gap-1 text-[11px] text-rose-400 hover:text-rose-300"
                   >
-                    <Globe className="h-3 w-3" />
-                    <span>{analyzingPrompt ? "Checking..." : "Analyze language & safety"}</span>
+                    <X className="h-3 w-3" />
+                    <span>Clear</span>
                   </button>
-                </div>
-                <textarea
-                  id="image-prompt"
-                  rows={4}
-                  value={prompt}
-                  maxLength={1500}
-                  onChange={(e) => {
-                    setPrompt(e.target.value);
-                    setAnalysis(null);
-                    setIdempotencyKey(generateIdempotencyKey());
-                  }}
-                  placeholder="Write in English, Hindi (हिन्दी), Hinglish, or other supported languages... e.g. Ek futuristic city dikhao jahan raat me neon lights ho"
-                  className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500/60 focus:outline-none"
-                />
-                <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-500">
-                  <span>Multilingual auto-detection preserves creative intent</span>
-                  <span className="font-mono">{prompt.length} / 1500</span>
-                </div>
+                )}
               </div>
+
+              {uploadPreviewUrl && uploadFile ? (
+                <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950 p-2">
+                  <img
+                    src={uploadPreviewUrl}
+                    alt="Uploaded reference preview"
+                    className="mx-auto max-h-48 w-full rounded-lg object-contain"
+                  />
+                  <p className="mt-1.5 truncate text-center text-[11px] text-zinc-400">
+                    {uploadFile.name} · {formatBytes(uploadFile.size)} (normalized &lt;512px before
+                    FLUX.2 klein)
+                  </p>
+                </div>
+              ) : (
+                <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-zinc-700 bg-zinc-950/60 px-4 py-6 text-center transition hover:border-indigo-500/60 hover:bg-zinc-900/60">
+                  <Upload className="h-5 w-5 text-indigo-400" />
+                  <span className="mt-2 text-xs font-medium text-zinc-200">
+                    Choose an image to edit
+                  </span>
+                  <span className="mt-1 text-[11px] text-zinc-500">
+                    Checked automatically by Cloudflare vision safety before charging credits
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={(e) => handleFileSelected(e.target.files?.[0] ?? null)}
+                    className="sr-only"
+                  />
+                </label>
+              )}
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-[11px] text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={confirmImageRights}
+                  onChange={(e) => setConfirmImageRights(e.target.checked)}
+                  className="mt-0.5 rounded border-zinc-700 bg-zinc-900 text-indigo-500"
+                />
+                <span>
+                  <strong className="inline-flex items-center gap-1 text-zinc-100">
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                    Rights &amp; Safety Confirmation:
+                  </strong>{" "}
+                  I confirm I have permission to use and edit this image, and it will not create
+                  misleading, deceptive, or non-consensual content of real people.
+                </span>
+              </label>
+            </div>
+          )}
+
+            <div>
+              <div className="mb-1.5 flex items-center justify-between">
+                <label htmlFor="image-prompt" className="text-xs font-medium text-zinc-300">
+                  {mode === "i2i" ? "Edit Instruction Prompt" : "Prompt Input"}
+                </label>
+                <button
+                  type="button"
+                  disabled={analyzingPrompt || prompt.trim().length < 3}
+                  onClick={() => void handleAnalyzePrompt()}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 hover:text-indigo-300 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Globe className="h-3 w-3" />
+                  <span>{analyzingPrompt ? "Checking..." : "Analyze language & safety"}</span>
+                </button>
+              </div>
+              <textarea
+                id="image-prompt"
+                rows={4}
+                value={prompt}
+                maxLength={1500}
+                onChange={(e) => {
+                  setPrompt(e.target.value);
+                  setAnalysis(null);
+                  setIdempotencyKey(generateIdempotencyKey());
+                }}
+                placeholder={
+                  mode === "i2i"
+                    ? "Describe what to change (English, Hindi, Hinglish)... e.g. Change background to warm monsoon sunset with soft golden light"
+                    : "Write in English, Hindi (हिन्दी), Hinglish, or other supported languages... e.g. Ek futuristic city dikhao jahan raat me neon lights ho"
+                }
+                className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500/60 focus:outline-none"
+              />
+              <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-500">
+                <span>Multilingual auto-detection preserves creative intent</span>
+                <span className="font-mono">{prompt.length} / 1500</span>
+              </div>
+            </div>
 
               {analysis && (
                 <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-xs">
@@ -391,43 +531,65 @@ export function ImageStudioPage() {
                 </div>
               )}
 
-              <div className="grid gap-4 sm:grid-cols-2">
+              {mode === "i2i" ? (
                 <div>
-                  <label htmlFor="image-quality" className="mb-1.5 block text-xs font-medium text-zinc-300">
-                    Quality Selection
+                  <label htmlFor="edit-aspect" className="mb-1.5 block text-xs font-medium text-zinc-300">
+                    Output Aspect Ratio (FLUX.2 klein · 4 fixed steps · 5 credits)
                   </label>
                   <select
-                    id="image-quality"
-                    value={quality}
-                    onChange={(e) => {
-                      setQuality(e.target.value as ImageQuality);
-                      setIdempotencyKey(generateIdempotencyKey());
-                    }}
+                    id="edit-aspect"
+                    value={editAspectRatio}
+                    onChange={(e) => setEditAspectRatio(e.target.value)}
                     className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
                   >
-                    <option value="standard">Standard · 4 steps (5 credits)</option>
-                    <option value="high_quality">High-Quality · 8 steps (10 credits)</option>
+                    {(editCapabilities?.supported_aspect_ratios ?? ["1:1", "4:3", "3:4", "16:9", "9:16"]).map(
+                      (ratio) => (
+                        <option key={ratio} value={ratio}>
+                          {ratio} (~1 MP output)
+                        </option>
+                      ),
+                    )}
                   </select>
                 </div>
+              ) : (
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <label htmlFor="image-quality" className="mb-1.5 block text-xs font-medium text-zinc-300">
+                      Quality Selection
+                    </label>
+                    <select
+                      id="image-quality"
+                      value={quality}
+                      onChange={(e) => {
+                        setQuality(e.target.value as ImageQuality);
+                        setIdempotencyKey(generateIdempotencyKey());
+                      }}
+                      className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
+                    >
+                      <option value="standard">Standard · 4 steps (5 credits)</option>
+                      <option value="high_quality">High-Quality · 8 steps (10 credits)</option>
+                    </select>
+                  </div>
 
-                <div>
-                  <label htmlFor="image-aspect" className="mb-1.5 block text-xs font-medium text-zinc-300">
-                    Aspect Ratio (Model Supported)
-                  </label>
-                  <select
-                    id="image-aspect"
-                    value={aspectRatio}
-                    onChange={(e) => setAspectRatio(e.target.value)}
-                    className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
-                  >
-                    {(capabilities?.supported_aspect_ratios ?? ["1:1"]).map((ratio) => (
-                      <option key={ratio} value={ratio}>
-                        {ratio} Square (FLUX.1 schnell native)
-                      </option>
-                    ))}
-                  </select>
+                  <div>
+                    <label htmlFor="image-aspect" className="mb-1.5 block text-xs font-medium text-zinc-300">
+                      Aspect Ratio (Model Supported)
+                    </label>
+                    <select
+                      id="image-aspect"
+                      value={aspectRatio}
+                      onChange={(e) => setAspectRatio(e.target.value)}
+                      className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
+                    >
+                      {(capabilities?.supported_aspect_ratios ?? ["1:1"]).map((ratio) => (
+                        <option key={ratio} value={ratio}>
+                          {ratio} Square (FLUX.1 schnell native)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div className="space-y-2 rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-3 text-[11px] text-zinc-400">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -439,8 +601,8 @@ export function ImageStudioPage() {
                     <span>Target Project</span>
                   </label>
                   <span>
-                    {capabilities
-                      ? `${formatBytes(capabilities.storage_used_bytes)} / ${formatBytes(capabilities.storage_cap_bytes)} used`
+                    {activeCaps
+                      ? `${formatBytes(activeCaps.storage_used_bytes)} / ${formatBytes(activeCaps.storage_cap_bytes)} used`
                       : "—"}
                   </span>
                 </div>
@@ -464,7 +626,9 @@ export function ImageStudioPage() {
                   )}
                 </select>
                 <span className="block text-zinc-500">
-                  FLUX.1 schnell natively outputs 1:1 square images and does not accept negative prompts.
+                  {mode === "i2i"
+                    ? "FLUX.2 klein accepts <512px reference images (resized automatically) at fixed 4 steps; vision + text safety checks run before charging."
+                    : "FLUX.1 schnell natively outputs 1:1 square images and does not accept negative prompts."}
                 </span>
               </div>
 
@@ -476,11 +640,14 @@ export function ImageStudioPage() {
                     <p className="text-[11px] text-zinc-500">
                       App daily image usage:{" "}
                       {quote ? `${quote.daily_used} / ${quote.daily_limit}` : "—"}
+                      {quote?.cf_neurons_limit
+                        ? ` · CF Neurons: ${quote.cf_neurons_used ?? 0} / ${quote.cf_neurons_limit}`
+                        : ""}
                     </p>
                   </div>
                   <div className="text-right">
                     <span className="font-mono text-sm font-semibold text-zinc-100">
-                      {quote ? `${quote.credit_cost} credits` : "—"}
+                      {quote ? `${quote.credit_cost} credits` : mode === "i2i" ? "5 credits" : "—"}
                     </span>
                     {quote && (
                       <p className="text-[11px] text-zinc-500">
@@ -509,14 +676,14 @@ export function ImageStudioPage() {
                 )}
                 <span>
                   {submitting
-                    ? "Reserving credits..."
+                    ? "Running safety & reserving credits..."
                     : isJobInFlight
                       ? activeJob?.status_label || "Processing..."
-                      : "Generate Image"}
+                      : mode === "i2i"
+                        ? "Apply AI Edit (5 credits)"
+                        : "Generate Image"}
                 </span>
               </button>
-            </>
-          )}
         </SurfaceCard>
 
         {/* Preview & Real Job Status Column */}

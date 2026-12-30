@@ -1,17 +1,29 @@
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.security import AuthenticatedUser, get_current_user
 from app.db.session import get_db
-from app.providers.base import ImageProvider, VideoProvider
+from app.providers.base import MAX_UPLOAD_IMAGE_BYTES, ImageProvider, VideoProvider
 from app.schemas.credits import QuoteRequest, QuoteResponse
 from app.schemas.generations import (
     GenerationCreateResponse,
     GenerationListResponse,
     GenerationStatusResponse,
     ImageCapabilitiesResponse,
+    ImageEditCapabilitiesResponse,
     ImageGenerationRequest,
     VideoCapabilitiesResponse,
     VideoGenerationRequest,
@@ -21,6 +33,7 @@ from app.services.generation_service import (
     cancel_generation_job,
     get_generation_job,
     get_image_capabilities,
+    get_image_edit_capabilities,
     get_image_provider,
     get_prompt_assistant,
     get_session_factory,
@@ -28,8 +41,10 @@ from app.services.generation_service import (
     get_video_capabilities,
     get_video_provider,
     list_generation_jobs,
+    process_image_edit_generation_job,
     process_image_generation_job,
     process_video_generation_job,
+    submit_image_edit_generation,
     submit_image_generation,
     submit_video_generation,
 )
@@ -56,6 +71,16 @@ def image_capabilities(
 ) -> ImageCapabilitiesResponse:
     """Expose supported qualities, aspect ratios, and configuration state for connected image model."""
     return get_image_capabilities(db, current_user.user_id, image_provider)
+
+
+@router.get("/image-edit/capabilities", response_model=ImageEditCapabilitiesResponse)
+def image_edit_capabilities(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    image_provider: ImageProvider = Depends(get_image_provider),
+) -> ImageEditCapabilitiesResponse:
+    """Expose supported upload constraints, aspect ratios, pricing, and neuron quota for FLUX.2 klein."""
+    return get_image_edit_capabilities(db, current_user.user_id, image_provider)
 
 
 @router.get("/video/capabilities", response_model=VideoCapabilitiesResponse)
@@ -99,6 +124,60 @@ def create_image_generation(
             session_factory=session_factory,
             image_provider=image_provider,
             storage_service=storage_service,
+        )
+    return response
+
+
+@router.post(
+    "/image-edit",
+    response_model=GenerationCreateResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def create_image_edit_generation(
+    background_tasks: BackgroundTasks,
+    image: UploadFile = File(...),
+    prompt: str = Form(...),
+    aspect_ratio: str = Form("1:1"),
+    confirm_image_rights: bool = Form(False),
+    project_id: uuid.UUID | None = Form(None),
+    seed: int | None = Form(None),
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    image_provider: ImageProvider = Depends(get_image_provider),
+    storage_service: StorageService = Depends(get_storage_service),
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
+) -> GenerationCreateResponse:
+    """Queue a persistent Image-to-Image edit using FLUX.2 klein with strict safety & 5 credits."""
+    raw_bytes = await image.read(MAX_UPLOAD_IMAGE_BYTES + 1)
+    if len(raw_bytes) > MAX_UPLOAD_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Uploaded image exceeds the 10 MB limit. No credits were charged.",
+        )
+
+    response, should_enqueue, prepared_bytes, prepared_mime = submit_image_edit_generation(
+        db,
+        user_id=current_user.user_id,
+        raw_prompt=prompt,
+        raw_image_bytes=raw_bytes,
+        aspect_ratio=aspect_ratio,
+        confirm_image_rights=confirm_image_rights,
+        project_id=project_id,
+        seed=seed,
+        idempotency_key=idempotency_key,
+        image_provider=image_provider,
+        storage_service=storage_service,
+    )
+    if should_enqueue:
+        background_tasks.add_task(
+            process_image_edit_generation_job,
+            response.job.id,
+            session_factory=session_factory,
+            image_provider=image_provider,
+            storage_service=storage_service,
+            source_image_bytes=prepared_bytes,
+            source_mime_type=prepared_mime,
         )
     return response
 

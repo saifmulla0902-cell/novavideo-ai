@@ -34,8 +34,10 @@ class Settings(BaseSettings):
     CLOUDFLARE_ACCOUNT_ID: str | None = None
     CLOUDFLARE_API_TOKEN: str | None = None
     CLOUDFLARE_IMAGE_MODEL: str = "@cf/black-forest-labs/flux-1-schnell"
+    CLOUDFLARE_IMAGE_EDIT_MODEL: str = "@cf/black-forest-labs/flux-2-klein-4b"
     CLOUDFLARE_TEXT_MODEL: str = "@cf/meta/llama-3.1-8b-instruct-fast"
     CLOUDFLARE_MODERATION_MODEL: str = "@cf/meta/llama-guard-3-8b"
+    CLOUDFLARE_VISION_MODEL: str = "@cf/meta/llama-3.2-11b-vision-instruct"
 
     HF_TOKEN: str | None = None
     HF_VIDEO_SPACE: str | None = None
