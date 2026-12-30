@@ -59,10 +59,17 @@
 - [x] Run final `npm run build` (`2.93s`) & `pytest -v` (`31 passed, 1 skipped`) after progress animation update before committing Phase 6
 
 ## Phase 7: Image Editing, Image-to-Video, Projects, Scene Builder
-- [ ] Pending
+- [x] Part 1 (My Projects): Backend CRUD + clip timeline API (`backend/app/api/v1/projects.py`, `backend/app/services/project_service.py`, `backend/app/schemas/projects.py`) with non-destructive project & clip delete (saved media & storage stay intact) and constraint-safe clip reordering/compaction
+- [x] Part 1 (My Projects): Frontend `My Projects` workspace (`MyProjectsPage.tsx`), sequential storyboard preview player, `My Creations` "Add to project" modal, Dashboard real project summary, and Studio target project dropdowns
+- [x] Part 1 (My Projects): Isolated tests (`backend/tests/test_projects.py`) + live user verification using existing saved images/videos (zero AI calls)
+- [x] Postponed items marked visibly disabled `"Coming soon"`: Image-to-Image editing (`ImageStudioPage.tsx`), Image-to-Video (`VideoStudioPage.tsx`), and Clip Trim (`MyProjectsPage.tsx`)
 
 ## Phase 8: Admin Panel
-- [ ] Pending
+- [x] Backend admin endpoints (`backend/app/api/v1/admin.py`, `admin_service.py`, `schemas/admin.py`) protected strictly by `Depends(require_admin)`: overview stats, provider status, storage usage, searchable user list, filterable job list, manual job refund, audited credit adjustment (`credit_ledger` `admin_adjustment`), pricing rules, and system daily/storage limits
+- [x] Database-only admin promotion instructions documented in `README.md` (zero public promote endpoints)
+- [x] Frontend `AdminPanelPage.tsx` + role-gated `<AdminRoute />` + hidden sidebar navigation for non-admin users (`AppLayout.tsx`)
+- [x] Isolated tests in `backend/tests/test_admin.py` verifying normal users receive `403` on every admin API and audited credit adjustments/settings updates behave accurately without AI calls
+- [ ] Run `pytest -v`, `npm run build`, promote admin in Supabase SQL Editor, and verify live Admin Panel with real data before approval
 
 ## Phase 9: Testing, Bug Fixes, Documentation
 - [ ] Pending

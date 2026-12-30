@@ -28,6 +28,7 @@ interface NavItem {
   to: string;
   icon: LucideIcon;
   soon?: boolean;
+  adminOnly?: boolean;
 }
 
 const SIDEBAR_ITEMS: NavItem[] = [
@@ -35,13 +36,13 @@ const SIDEBAR_ITEMS: NavItem[] = [
   { label: "Video Studio", to: "/app/video-studio", icon: Video },
   { label: "Image Studio", to: "/app/image-studio", icon: Image },
   { label: "My Creations", to: "/app/creations", icon: Film },
-  { label: "My Projects", to: "/app/projects", icon: FolderKanban, soon: true },
+  { label: "My Projects", to: "/app/projects", icon: FolderKanban },
   { label: "Generation History", to: "/app/history", icon: History },
   { label: "Credits", to: "/app/credits", icon: Coins },
   { label: "Profile", to: "/app/profile", icon: User },
   { label: "Settings", to: "/app/settings", icon: Settings },
   { label: "Help Center", to: "/app/help", icon: HelpCircle },
-  { label: "Admin Panel", to: "/app/admin", icon: Shield, soon: true },
+  { label: "Admin Panel", to: "/app/admin", icon: Shield, adminOnly: true },
 ];
 
 export function AppLayout() {
@@ -111,9 +112,12 @@ export function AppLayout() {
     </div>
   );
 
+  const isAdmin = userState?.roles.includes("admin") ?? false;
+  const visibleSidebarItems = SIDEBAR_ITEMS.filter((item) => !item.adminOnly || isAdmin);
+
   const renderNavLinks = (onNavigate?: () => void) => (
     <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-4" aria-label="Workspace navigation">
-      {SIDEBAR_ITEMS.map((item) => {
+      {visibleSidebarItems.map((item) => {
         const Icon = item.icon;
         return (
           <NavLink

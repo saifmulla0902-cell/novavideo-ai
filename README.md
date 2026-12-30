@@ -68,6 +68,23 @@ npm run dev
 
 Open `http://localhost:5173`.
 
+## Promoting an Admin User (Database-Only, No Public Endpoint)
+
+Admin privileges are stored strictly in PostgreSQL table `public.user_roles` (`role = 'admin'`). There is **no** public signup, API endpoint, or UI button to promote an account to admin.
+
+1. First sign in once with your Google account so your profile row exists in `public.profiles`.
+2. Open **Supabase Dashboard -> SQL Editor** and run:
+
+```sql
+INSERT INTO public.user_roles (id, user_id, role)
+SELECT gen_random_uuid(), p.id, 'admin'
+FROM public.profiles p
+WHERE lower(p.email) = lower('your-email@gmail.com')
+ON CONFLICT (user_id, role) DO NOTHING;
+```
+
+3. Click **Sync Balance** or refresh the app (`/app/dashboard`) — the **Admin Panel** item will appear in the sidebar for that account only.
+
 ## Zero-Cost Guarantee
 
 All planned services run strictly on free tiers with no credit card, paid plan, or paid fallback:

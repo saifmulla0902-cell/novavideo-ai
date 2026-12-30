@@ -1,5 +1,5 @@
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
-import { ProtectedRoute } from "./components/ProtectedRoute";
+import { AdminRoute, ProtectedRoute } from "./components/ProtectedRoute";
 import { AuthProvider } from "./context/AuthContext";
 import { AppLayout } from "./layouts/AppLayout";
 import { AdminPanelPage } from "./pages/AdminPanelPage";
@@ -40,7 +40,9 @@ export function App() {
               <Route path="history" element={<GenerationHistoryPage />} />
               <Route path="credits" element={<CreditsPage />} />
               <Route path="profile" element={<ProfilePage />} />
-              <Route path="admin" element={<AdminPanelPage />} />
+              <Route element={<AdminRoute />}>
+                <Route path="admin" element={<AdminPanelPage />} />
+              </Route>
             </Route>
 
             {/* Public Workspace Info & Diagnostics */}
