@@ -41,6 +41,7 @@ class Settings(BaseSettings):
 
     HF_TOKEN: str | None = None
     HF_VIDEO_SPACE: str | None = None
+    HF_I2V_SPACE: str = "zerogpu-aoti/wan2-2-fp8da-aoti-faster"
     HF_VIDEO_TIMEOUT_SECONDS: int = 300
 
     @property

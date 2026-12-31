@@ -1,5 +1,8 @@
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import logging
+from pathlib import Path
+import tempfile
 import threading
 import time
 import uuid
@@ -12,18 +15,23 @@ from app.core.config import Settings, get_settings
 from app.db.models import CreditWallet, GenerationJob, MediaAsset, Profile, Project, SystemSetting
 from app.db.session import _get_session_factory
 from app.providers.base import (
+    MAX_UPLOAD_IMAGE_BYTES,
     ImageEditInput,
     ImageGenerationInput,
     ImageProvider,
     ProviderError,
+    ProviderExecutionError,
     ProviderNotConfiguredError,
     ProviderQuotaError,
     VideoGenerationInput,
+    VideoGenerationOutput,
     VideoProvider,
+    VisionSafetyResult,
     prepare_uploaded_image_for_edit,
+    prepare_uploaded_image_for_video,
 )
 from app.providers.cloudflare import FLUX2_KLEIN_DIMENSIONS, CloudflareImageProvider
-from app.providers.huggingface import HuggingFaceWanVideoProvider
+from app.providers.huggingface import HuggingFaceWanI2VProvider, HuggingFaceWanVideoProvider
 from app.schemas.credits import QuoteRequest
 from app.schemas.generations import (
     GenerationCreateResponse,
@@ -39,6 +47,7 @@ from app.schemas.generations import (
     MediaListResponse,
     VideoCapabilitiesResponse,
     VideoGenerationRequest,
+    VideoI2VCapabilitiesResponse,
 )
 from app.services.credit_service import (
     CF_NEURON_COSTS,
@@ -51,6 +60,7 @@ from app.services.credit_service import (
     get_credit_balances,
     quote_generation,
     record_cf_neuron_usage,
+    record_hf_gpu_seconds_usage,
     refund_failed_job,
     reserve_generation_credits,
 )
@@ -69,12 +79,18 @@ from app.services.storage_service import (
     StorageService,
     SupabaseStorageService,
 )
+from app.services.video_concat_service import (
+    extract_last_frame_png,
+    is_ffmpeg_available,
+    join_mp4_clips,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PER_USER_STORAGE_CAP_BYTES = 52_428_800  # 50 MB
 IMAGE_JOB_TIMEOUT_SECONDS = 180
 VIDEO_JOB_TIMEOUT_SECONDS = 360
+VIDEO_CHAINED_JOB_TIMEOUT_SECONDS = 540
 VIDEO_QUEUE_WAIT_SECONDS = 300
 IN_FLIGHT_STATUSES = ("preparing_prompt", "waiting_in_queue", "generating", "saving")
 
@@ -98,6 +114,10 @@ def get_image_provider(settings: Settings = Depends(get_settings)) -> ImageProvi
 
 def get_video_provider(settings: Settings = Depends(get_settings)) -> VideoProvider:
     return HuggingFaceWanVideoProvider(settings)
+
+
+def get_video_i2v_provider(settings: Settings = Depends(get_settings)) -> VideoProvider:
+    return HuggingFaceWanI2VProvider(settings)
 
 
 def get_prompt_assistant(settings: Settings = Depends(get_settings)) -> ImageProvider:
@@ -160,54 +180,46 @@ def get_image_capabilities(
     )
 
 
-def get_image_edit_capabilities(
-    db: Session,
-    user_id: uuid.UUID,
-    image_provider: ImageProvider,
-) -> ImageEditCapabilitiesResponse:
-    caps = image_provider.edit_capabilities()
-    configured = image_provider.is_configured() and image_provider.is_vision_safety_configured()
-    profile = db.scalar(select(Profile).where(Profile.id == user_id))
-    used_bytes = int(profile.storage_used_bytes if profile else 0)
-    cap_bytes = get_per_user_storage_cap_bytes(db)
-    cf_used, _ = get_cf_neuron_usage(db)
-    cf_limit = get_cf_neuron_limit(db)
-    edit_quote = quote_generation(
-        db,
-        user_id,
-        QuoteRequest(media_type="image", quality="standard_editing"),
-    )
+def _supported_video_durations(
+    video_provider: VideoProvider,
+    video_i2v_provider: VideoProvider | None,
+) -> list[int]:
+    durations = list(video_provider.capabilities().supported_durations)
+    if (
+        video_provider.supports_clip_chaining()
+        and video_i2v_provider is not None
+        and video_i2v_provider.is_configured()
+        and video_i2v_provider.supports_clip_chaining()
+        and is_ffmpeg_available()
+    ):
+        for ext_dur in (6, 8):
+            if ext_dur not in durations:
+                durations.append(ext_dur)
+    return durations
 
-    return ImageEditCapabilitiesResponse(
-        provider_name=caps.provider_name,
-        model_id=caps.model_id,
-        vision_safety_model=caps.vision_safety_model,
-        is_configured=configured,
-        provider_message=(
-            "Cloudflare Workers AI FLUX.2 klein editor and vision safety model are ready."
-            if configured
-            else "AI image editing or vision safety service is not configured yet."
-        ),
-        supported_aspect_ratios=list(caps.supported_aspect_ratios),
-        supported_input_mime_types=list(caps.supported_input_mime_types),
-        max_input_bytes=caps.max_input_bytes,
-        max_input_dimension=caps.max_input_dimension,
-        max_prompt_length=caps.max_prompt_length,
-        credit_cost=edit_quote.credit_cost,
-        cf_neurons_used=cf_used,
-        cf_neurons_limit=cf_limit,
-        storage_used_bytes=used_bytes,
-        storage_cap_bytes=cap_bytes,
-    )
+
+def _supported_i2v_durations(video_i2v_provider: VideoProvider) -> list[int]:
+    durations = list(video_i2v_provider.i2v_capabilities().supported_durations)
+    if (
+        video_i2v_provider.is_configured()
+        and video_i2v_provider.supports_clip_chaining()
+        and is_ffmpeg_available()
+    ):
+        for ext_dur in (6, 8):
+            if ext_dur not in durations:
+                durations.append(ext_dur)
+    return durations
 
 
 def get_video_capabilities(
     db: Session,
     user_id: uuid.UUID,
     video_provider: VideoProvider,
+    video_i2v_provider: VideoProvider | None = None,
 ) -> VideoCapabilitiesResponse:
     caps = video_provider.capabilities()
     configured = video_provider.is_configured()
+    supported_durations = _supported_video_durations(video_provider, video_i2v_provider)
     profile = db.scalar(select(Profile).where(Profile.id == user_id))
     used_bytes = int(profile.storage_used_bytes if profile else 0)
     cap_bytes = get_per_user_storage_cap_bytes(db)
@@ -222,7 +234,7 @@ def get_video_capabilities(
             if configured
             else "AI generation provider is not configured yet."
         ),
-        supported_durations=list(caps.supported_durations),
+        supported_durations=supported_durations,
         supported_resolutions=list(caps.supported_resolutions),
         supported_aspect_ratios=list(caps.supported_aspect_ratios),
         supports_image_to_video=caps.supports_image_to_video,
@@ -231,6 +243,68 @@ def get_video_capabilities(
         estimated_gpu_seconds=caps.estimated_gpu_seconds,
         daily_video_used=balances.app_daily_usage.video_used,
         daily_video_limit=balances.app_daily_usage.video_limit,
+        hf_gpu_seconds_used=balances.app_daily_usage.hf_gpu_seconds_used,
+        hf_gpu_seconds_limit=balances.app_daily_usage.hf_gpu_seconds_limit,
+        storage_used_bytes=used_bytes,
+        storage_cap_bytes=cap_bytes,
+    )
+
+
+def get_video_i2v_capabilities(
+    db: Session,
+    user_id: uuid.UUID,
+    video_i2v_provider: VideoProvider,
+    vision_provider: ImageProvider,
+) -> VideoI2VCapabilitiesResponse:
+    caps = video_i2v_provider.i2v_capabilities()
+    supported_durations = _supported_i2v_durations(video_i2v_provider)
+    configured = (
+        video_i2v_provider.is_configured()
+        and vision_provider.is_vision_safety_configured()
+    )
+    vision_model = vision_provider.edit_capabilities().vision_safety_model
+    profile = db.scalar(select(Profile).where(Profile.id == user_id))
+    used_bytes = int(profile.storage_used_bytes if profile else 0)
+    cap_bytes = get_per_user_storage_cap_bytes(db)
+    balances = get_credit_balances(db, user_id)
+    i2v_quote = quote_generation(
+        db,
+        user_id,
+        QuoteRequest(
+            media_type="video",
+            duration_seconds=4,
+            resolution="480p",
+            job_type="image_to_video",
+        ),
+    )
+
+    if configured:
+        msg = f"Hugging Face ZeroGPU Space ({caps.model_id}) and vision safety check are ready."
+    elif not video_i2v_provider.is_configured():
+        msg = "Image-to-Video provider is not configured yet (HF_TOKEN / HF_I2V_SPACE)."
+    else:
+        msg = "Uploaded image safety check is unavailable. Configure Cloudflare vision safety first."
+
+    return VideoI2VCapabilitiesResponse(
+        provider_name=caps.provider_name,
+        model_id=caps.model_id,
+        vision_safety_model=vision_model,
+        is_configured=configured,
+        provider_message=msg,
+        supported_durations=supported_durations,
+        supported_resolutions=list(caps.supported_resolutions),
+        supported_input_mime_types=["image/png", "image/jpeg", "image/webp"],
+        max_input_bytes=MAX_UPLOAD_IMAGE_BYTES,
+        supports_negative_prompt=caps.supports_negative_prompt,
+        max_prompt_length=caps.max_prompt_length,
+        estimated_gpu_seconds=caps.estimated_gpu_seconds,
+        credit_cost=i2v_quote.credit_cost,
+        daily_video_used=balances.app_daily_usage.video_used,
+        daily_video_limit=balances.app_daily_usage.video_limit,
+        hf_gpu_seconds_used=balances.app_daily_usage.hf_gpu_seconds_used,
+        hf_gpu_seconds_limit=balances.app_daily_usage.hf_gpu_seconds_limit,
+        cf_neurons_used=balances.app_daily_usage.cf_neurons_used,
+        cf_neurons_limit=balances.app_daily_usage.cf_neurons_limit,
         storage_used_bytes=used_bytes,
         storage_cap_bytes=cap_bytes,
     )
@@ -666,6 +740,7 @@ def submit_video_generation(
     video_provider: VideoProvider,
     storage_service: StorageService,
     prompt_assistant: ImageProvider | None = None,
+    video_i2v_provider: VideoProvider | None = None,
 ) -> tuple[GenerationCreateResponse, bool]:
     """
     Validate requested video settings against live Space capabilities, run safety moderation &
@@ -690,12 +765,13 @@ def submit_video_generation(
         )
 
     caps = video_provider.capabilities()
-    if payload.duration_seconds not in caps.supported_durations:
+    supported_durations = _supported_video_durations(video_provider, video_i2v_provider)
+    if payload.duration_seconds not in supported_durations:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 f"Connected model ({caps.model_id}) supports durations "
-                f"{', '.join(str(d) + 's' for d in caps.supported_durations)} only."
+                f"{', '.join(str(d) + 's' for d in supported_durations)} only."
             ),
         )
     if payload.resolution not in caps.supported_resolutions:
@@ -765,6 +841,12 @@ def submit_video_generation(
                 "resolution": payload.resolution,
                 "aspect_ratio": payload.aspect_ratio,
                 "space_id": caps.model_id,
+                "clip_chaining": payload.duration_seconds in (6, 8),
+                "subclip_durations": (
+                    [3, 3]
+                    if payload.duration_seconds == 6
+                    else ([4, 4] if payload.duration_seconds == 8 else [4])
+                ),
             }
             job.updated_at = datetime.now(timezone.utc)
             db.commit()
@@ -974,6 +1056,84 @@ def process_image_generation_job(
             )
 
 
+def _moderate_uploaded_image_and_prompts(
+    db: Session,
+    *,
+    original_prompt: str,
+    negative_prompt: str | None,
+    prepared_bytes: bytes,
+    prepared_mime: str,
+    vision_client: ImageProvider,
+) -> tuple[NormalizedPromptResult, VisionSafetyResult]:
+    needed_neurons = (
+        CF_NEURON_COSTS["image_safety"]
+        + CF_NEURON_COSTS["text_safety"]
+        + (CF_NEURON_COSTS["text_safety"] if negative_prompt and negative_prompt.strip() else 0)
+    )
+    check_cf_neuron_quota(db, additional_neurons=needed_neurons)
+
+    try:
+        text_client = vision_client if hasattr(vision_client, "run_text_chat") else None
+        normalized_res = normalize_prompt(original_prompt, ai_client=text_client)  # type: ignore[arg-type]
+        if normalized_res.used_ai_normalization:
+            record_cf_neuron_usage(
+                db, category="translation", neurons=CF_NEURON_COSTS["translation"]
+            )
+
+        vision_verdict = enforce_uploaded_image_and_edit_safety(
+            image_bytes=prepared_bytes,
+            mime_type=prepared_mime,
+            original_prompt=normalized_res.original_prompt,
+            normalized_prompt=normalized_res.normalized_prompt,
+            vision_client=vision_client,  # type: ignore[arg-type]
+            on_vision_call=lambda: record_cf_neuron_usage(
+                db, category="image_safety", neurons=CF_NEURON_COSTS["image_safety"]
+            ),
+            on_text_safety_call=lambda: record_cf_neuron_usage(
+                db, category="text_safety", neurons=CF_NEURON_COSTS["text_safety"]
+            ),
+            on_text_chat_call=lambda: record_cf_neuron_usage(
+                db, category="translation", neurons=CF_NEURON_COSTS["translation"]
+            ),
+        )
+        if negative_prompt and negative_prompt.strip():
+            mod_client = (
+                vision_client if hasattr(vision_client, "run_moderation_check") else None
+            )
+            enforce_prompt_safety(
+                original_prompt=negative_prompt.strip(),
+                ai_client=mod_client,  # type: ignore[arg-type]
+                on_ai_call=lambda: record_cf_neuron_usage(
+                    db, category="text_safety", neurons=CF_NEURON_COSTS["text_safety"]
+                ),
+            )
+    except ProviderQuotaError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
+    except ProviderNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except ProviderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    return normalized_res, vision_verdict
+
+
+def _predict_i2v_aspect_ratio(width: int, height: int) -> str:
+    if max(width, height) <= 0:
+        return "1:1"
+    if abs(width - height) / max(width, height) <= 0.15:
+        return "1:1"
+    return "16:9" if width > height else "9:16"
+
+
 def submit_image_edit_generation(
     db: Session,
     *,
@@ -1087,50 +1247,14 @@ def submit_image_edit_generation(
 
     target_project = _resolve_target_project(db, user_id, project_id)
 
-    check_cf_neuron_quota(
+    normalized_res, vision_verdict = _moderate_uploaded_image_and_prompts(
         db,
-        additional_neurons=CF_NEURON_COSTS["image_safety"] + CF_NEURON_COSTS["text_safety"],
+        original_prompt=original_prompt,
+        negative_prompt=None,
+        prepared_bytes=prepared_bytes,
+        prepared_mime=prepared_mime,
+        vision_client=image_provider,
     )
-
-    try:
-        text_client = image_provider if hasattr(image_provider, "run_text_chat") else None
-        normalized_res = normalize_prompt(original_prompt, ai_client=text_client)  # type: ignore[arg-type]
-        if normalized_res.used_ai_normalization:
-            record_cf_neuron_usage(
-                db, category="translation", neurons=CF_NEURON_COSTS["translation"]
-            )
-
-        vision_verdict = enforce_uploaded_image_and_edit_safety(
-            image_bytes=prepared_bytes,
-            mime_type=prepared_mime,
-            original_prompt=normalized_res.original_prompt,
-            normalized_prompt=normalized_res.normalized_prompt,
-            vision_client=image_provider,  # type: ignore[arg-type]
-            on_vision_call=lambda: record_cf_neuron_usage(
-                db, category="image_safety", neurons=CF_NEURON_COSTS["image_safety"]
-            ),
-            on_text_safety_call=lambda: record_cf_neuron_usage(
-                db, category="text_safety", neurons=CF_NEURON_COSTS["text_safety"]
-            ),
-            on_text_chat_call=lambda: record_cf_neuron_usage(
-                db, category="translation", neurons=CF_NEURON_COSTS["translation"]
-            ),
-        )
-    except ProviderQuotaError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=str(exc),
-        ) from exc
-    except ProviderNotConfiguredError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
-    except ProviderError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
 
     job, remaining_balance, replayed = reserve_generation_credits(
         db,
@@ -1191,6 +1315,209 @@ def submit_image_edit_generation(
         not replayed,
         prepared_bytes,
         prepared_mime,
+    )
+
+
+def submit_video_i2v_generation(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    raw_prompt: str,
+    negative_prompt: str | None,
+    raw_image_bytes: bytes,
+    duration_seconds: int,
+    resolution: str,
+    confirm_image_rights: bool,
+    project_id: uuid.UUID | None,
+    idempotency_key: str,
+    video_i2v_provider: VideoProvider,
+    vision_client: ImageProvider,
+    storage_service: StorageService,
+) -> tuple[GenerationCreateResponse, bool, bytes]:
+    """
+    Validate uploaded image, user rights checkbox, Space capabilities, and fail-closed
+    vision + prompt safety BEFORE reserving 10 video credits, then queue sequential I2V worker.
+    """
+    if not video_i2v_provider.is_configured() or not vision_client.is_vision_safety_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Uploaded image safety check or Image-to-Video provider is unavailable. No credits were charged.",
+        )
+    if not storage_service.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Private cloud storage is not configured yet.",
+        )
+
+    cleaned_key = idempotency_key.strip()
+    if not cleaned_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Idempotency-Key header is required.",
+        )
+
+    if not confirm_image_rights:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "You must confirm you have permission to use this image and will not "
+                "create misleading content of real people."
+            ),
+        )
+
+    caps = video_i2v_provider.i2v_capabilities()
+    supported_durations = _supported_i2v_durations(video_i2v_provider)
+    if duration_seconds not in supported_durations:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Connected model ({caps.model_id}) supports durations "
+                f"{', '.join(str(d) + 's' for d in supported_durations)} only."
+            ),
+        )
+    if resolution not in caps.supported_resolutions:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Connected model ({caps.model_id}) supports resolutions "
+                f"{', '.join(caps.supported_resolutions)} only."
+            ),
+        )
+
+    replay = _replay_existing_job(
+        db,
+        user_id=user_id,
+        scoped_key=f"{user_id}:{cleaned_key}",
+        wallet_type="video",
+        storage_service=storage_service,
+    )
+    if replay is not None:
+        return replay, False, b""
+
+    original_prompt = clean_prompt_text(raw_prompt)
+    if len(original_prompt) < 3 or len(original_prompt) > caps.max_prompt_length:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Prompt must be between 3 and {caps.max_prompt_length} characters.",
+        )
+    clean_neg = negative_prompt.strip()[:1000] if negative_prompt and negative_prompt.strip() else None
+
+    quote_req = QuoteRequest(
+        media_type="video",
+        duration_seconds=duration_seconds,  # type: ignore[arg-type]
+        resolution=resolution,  # type: ignore[arg-type]
+        job_type="image_to_video",
+    )
+    quote = quote_generation(db, user_id, quote_req)
+    if not quote.quota_available:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=QUOTA_EXCEEDED_MESSAGE,
+        )
+    if not quote.can_afford:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=quote.reason or "Insufficient credits",
+        )
+
+    profile = db.scalar(select(Profile).where(Profile.id == user_id))
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User profile not found. Call POST /api/v1/auth/sync first.",
+        )
+    storage_cap_bytes = get_per_user_storage_cap_bytes(db)
+    if profile.storage_used_bytes >= storage_cap_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Free storage cap reached. Delete old media in My Creations before generating more.",
+        )
+
+    try:
+        prepared_bytes, prepared_mime, norm_w, norm_h = prepare_uploaded_image_for_video(
+            raw_image_bytes,
+            max_bytes=MAX_UPLOAD_IMAGE_BYTES,
+            max_edge=1280,
+        )
+    except ProviderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    target_project = _resolve_target_project(db, user_id, project_id)
+    normalized_res, vision_verdict = _moderate_uploaded_image_and_prompts(
+        db,
+        original_prompt=original_prompt,
+        negative_prompt=clean_neg,
+        prepared_bytes=prepared_bytes,
+        prepared_mime=prepared_mime,
+        vision_client=vision_client,
+    )
+
+    job, remaining_balance, replayed = reserve_generation_credits(
+        db,
+        user_id=user_id,
+        quote_req=quote_req,
+        original_prompt=normalized_res.original_prompt,
+        idempotency_key=cleaned_key,
+        project_id=target_project.id,
+        job_type_override="image_to_video",
+    )
+
+    if not replayed:
+        try:
+            predicted_aspect = _predict_i2v_aspect_ratio(norm_w, norm_h)
+            job.normalized_prompt = normalized_res.normalized_prompt
+            job.negative_prompt = clean_neg
+            job.detected_language = normalized_res.detected_language
+            job.provider_name = caps.provider_name
+            job.model_name = caps.model_id
+            job.status = "waiting_in_queue"
+            job.settings_json = {
+                **(job.settings_json or {}),
+                "duration_seconds": duration_seconds,
+                "resolution": resolution,
+                "aspect_ratio": predicted_aspect,
+                "source_width": norm_w,
+                "source_height": norm_h,
+                "source_mime_type": prepared_mime,
+                "confirm_image_rights": True,
+                "contains_real_person": vision_verdict.contains_real_person,
+                "image_safety_summary": vision_verdict.summary,
+                "space_id": caps.model_id,
+                "clip_chaining": duration_seconds in (6, 8),
+                "subclip_durations": (
+                    [3, 3]
+                    if duration_seconds == 6
+                    else ([4, 4] if duration_seconds == 8 else [4])
+                ),
+            }
+            job.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(job)
+        except Exception as exc:
+            db.rollback()
+            refund_failed_job(
+                db,
+                job_id=job.id,
+                user_id=user_id,
+                error_message="Failed to enqueue Image-to-Video job. Credits refunded.",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Could not enqueue Image-to-Video job. Reserved credits were refunded.",
+            ) from exc
+
+    serialized = _serialize_jobs(db, [job], storage_service)[0]
+    return (
+        GenerationCreateResponse(
+            job=serialized,
+            remaining_balance=remaining_balance,
+            replayed=replayed,
+        ),
+        not replayed,
+        prepared_bytes,
     )
 
 
@@ -1270,27 +1597,34 @@ def process_image_edit_generation_job(
             )
 
 
-def process_video_generation_job(
+def _run_locked_video_worker(
     job_id: uuid.UUID,
     *,
     session_factory: sessionmaker[Session],
-    video_provider: VideoProvider,
     storage_service: StorageService,
+    execute_provider: Callable[
+        [GenerationJob, Callable[[str], None], Callable[[int], None], Callable[[], None]],
+        VideoGenerationOutput,
+    ],
 ) -> None:
-    """
-    Execute a queued Text-to-Video job strictly one provider job at a time via
-    _VIDEO_PROVIDER_LOCK, persisting MP4 to private storage or refunding once on failure.
-    """
+    """Shared sequential ZeroGPU worker wrapper ensuring lock=1, actual GPU usage tracking, and single refund."""
     start_monotonic = time.monotonic()
     uploaded_path: str | None = None
+    spent_gpu_seconds = 0
     lock_acquired = _VIDEO_PROVIDER_LOCK.acquire(timeout=VIDEO_QUEUE_WAIT_SECONDS)
+
+    def _add_spent_gpu(secs: int) -> None:
+        nonlocal spent_gpu_seconds
+        spent_gpu_seconds += max(0, int(secs))
 
     try:
         with session_factory() as db:
+            job_type_for_quota = "text_to_video"
             try:
                 job = db.scalar(select(GenerationJob).where(GenerationJob.id == job_id))
                 if job is None or job.status not in IN_FLIGHT_STATUSES:
                     return
+                job_type_for_quota = job.job_type
 
                 if not lock_acquired:
                     raise ProviderExecutionError(
@@ -1302,11 +1636,6 @@ def process_video_generation_job(
                 job.started_at = job.started_at or now
                 job.updated_at = now
                 db.commit()
-
-                settings_dict = job.settings_json or {}
-                duration_seconds = int(settings_dict.get("duration_seconds") or 4)
-                resolution = str(settings_dict.get("resolution") or "480p")
-                aspect_ratio = str(settings_dict.get("aspect_ratio") or "16:9")
 
                 def _on_status(new_status: str) -> None:
                     if new_status not in ("waiting_in_queue", "generating"):
@@ -1320,22 +1649,33 @@ def process_video_generation_job(
                             target.updated_at = datetime.now(timezone.utc)
                             status_db.commit()
 
-                # Mark generating once Space dispatch begins unless provider overrides status transitions
+                def _touch_heartbeat() -> None:
+                    with session_factory() as beat_db:
+                        target = beat_db.scalar(
+                            select(GenerationJob).where(GenerationJob.id == job_id)
+                        )
+                        if target and target.status in IN_FLIGHT_STATUSES:
+                            target.updated_at = datetime.now(timezone.utc)
+                            beat_db.commit()
+
                 job.status = "generating"
                 job.updated_at = datetime.now(timezone.utc)
                 db.commit()
 
-                output = video_provider.generate_video(
-                    VideoGenerationInput(
-                        original_prompt=job.original_prompt,
-                        normalized_prompt=job.normalized_prompt or job.original_prompt,
-                        negative_prompt=job.negative_prompt,
-                        duration_seconds=duration_seconds,
-                        resolution=resolution,
-                        aspect_ratio=aspect_ratio,
-                    ),
-                    on_status=_on_status,
-                )
+                infer_start = time.monotonic()
+                output = execute_provider(job, _on_status, _add_spent_gpu, _touch_heartbeat)
+                if spent_gpu_seconds == 0:
+                    spent_gpu_seconds = (
+                        int(output.gpu_seconds_used)
+                        if output.gpu_seconds_used is not None
+                        else max(1, int(round(time.monotonic() - infer_start)))
+                    )
+                if spent_gpu_seconds > 0:
+                    record_hf_gpu_seconds_usage(
+                        db,
+                        category=job.job_type,
+                        gpu_seconds=spent_gpu_seconds,
+                    )
 
                 job.status = "saving"
                 job.updated_at = datetime.now(timezone.utc)
@@ -1358,6 +1698,15 @@ def process_video_generation_job(
                     storage_service=storage_service,
                 )
             except Exception as exc:
+                if spent_gpu_seconds > 0:
+                    try:
+                        record_hf_gpu_seconds_usage(
+                            db,
+                            category=job_type_for_quota,
+                            gpu_seconds=spent_gpu_seconds,
+                        )
+                    except Exception:
+                        pass
                 _handle_worker_exception(
                     db,
                     job_id=job_id,
@@ -1369,6 +1718,238 @@ def process_video_generation_job(
     finally:
         if lock_acquired:
             _VIDEO_PROVIDER_LOCK.release()
+
+
+def _execute_chained_second_clip_and_join(
+    *,
+    job: GenerationJob,
+    clip1_output: VideoGenerationOutput,
+    half_duration: int,
+    total_duration: int,
+    resolution: str,
+    video_i2v_provider: VideoProvider | None,
+    on_status: Callable[[str], None],
+    add_spent_gpu: Callable[[int], None],
+    touch_heartbeat: Callable[[], None],
+) -> VideoGenerationOutput:
+    """
+    Extend Clip 1 (3s or 4s) to 6s or 8s without slowing or looping:
+    extract Clip 1's last frame -> generate Clip 2 via I2V -> join with ffmpeg.
+    """
+    if video_i2v_provider is None or not video_i2v_provider.is_configured():
+        raise ProviderNotConfiguredError(
+            "Image-to-Video Space is unavailable for multi-clip 6s/8s video chaining."
+        )
+
+    touch_heartbeat()
+    last_frame_png = extract_last_frame_png(clip1_output.video_bytes)
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            delete=False, suffix=".png", prefix=f"novavideo_chain_{job.id}_"
+        ) as tmp_file:
+            tmp_file.write(last_frame_png)
+            tmp_path = tmp_file.name
+
+        clip2_start = time.monotonic()
+        clip2_output = video_i2v_provider.generate_image_to_video(
+            VideoGenerationInput(
+                original_prompt=job.original_prompt,
+                normalized_prompt=job.normalized_prompt or job.original_prompt,
+                negative_prompt=job.negative_prompt,
+                duration_seconds=half_duration,
+                resolution=resolution,
+                aspect_ratio=clip1_output.aspect_ratio,
+                source_image_path=tmp_path,
+            ),
+            on_status=on_status,
+        )
+        gpu2 = (
+            int(clip2_output.gpu_seconds_used)
+            if clip2_output.gpu_seconds_used is not None
+            else max(1, int(round(time.monotonic() - clip2_start)))
+        )
+        add_spent_gpu(gpu2)
+    finally:
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    joined_bytes, parsed_dur = join_mp4_clips(
+        clip1_output.video_bytes,
+        clip2_output.video_bytes,
+        target_width=clip1_output.width,
+        target_height=clip1_output.height,
+    )
+    final_duration = float(parsed_dur) if parsed_dur and parsed_dur >= (total_duration - 1.0) else float(total_duration)
+    return VideoGenerationOutput(
+        video_bytes=joined_bytes,
+        mime_type="video/mp4",
+        file_extension="mp4",
+        width=clip1_output.width,
+        height=clip1_output.height,
+        duration_seconds=round(final_duration, 2),
+        aspect_ratio=clip1_output.aspect_ratio,
+        provider_name=clip1_output.provider_name,
+        model_name=f"{clip1_output.model_name} + {clip2_output.model_name}",
+        gpu_seconds_used=None,
+    )
+
+
+def process_video_generation_job(
+    job_id: uuid.UUID,
+    *,
+    session_factory: sessionmaker[Session],
+    video_provider: VideoProvider,
+    storage_service: StorageService,
+    video_i2v_provider: VideoProvider | None = None,
+) -> None:
+    """
+    Execute a queued Text-to-Video job strictly one provider job at a time via
+    _VIDEO_PROVIDER_LOCK (supporting 4s single-clip and 6s/8s two-clip ffmpeg chaining).
+    """
+
+    def _exec(
+        job: GenerationJob,
+        on_status: Callable[[str], None],
+        add_spent_gpu: Callable[[int], None],
+        touch_heartbeat: Callable[[], None],
+    ) -> VideoGenerationOutput:
+        settings_dict = job.settings_json or {}
+        total_duration = int(settings_dict.get("duration_seconds") or 4)
+        resolution = str(settings_dict.get("resolution") or "480p")
+        aspect_ratio = str(settings_dict.get("aspect_ratio") or "16:9")
+
+        is_chained = total_duration in (6, 8)
+        clip1_duration = total_duration // 2 if is_chained else total_duration
+
+        clip1_start = time.monotonic()
+        clip1_output = video_provider.generate_video(
+            VideoGenerationInput(
+                original_prompt=job.original_prompt,
+                normalized_prompt=job.normalized_prompt or job.original_prompt,
+                negative_prompt=job.negative_prompt,
+                duration_seconds=clip1_duration,
+                resolution=resolution,
+                aspect_ratio=aspect_ratio,
+            ),
+            on_status=on_status,
+        )
+        gpu1 = (
+            int(clip1_output.gpu_seconds_used)
+            if clip1_output.gpu_seconds_used is not None
+            else max(1, int(round(time.monotonic() - clip1_start)))
+        )
+        add_spent_gpu(gpu1)
+
+        if not is_chained:
+            return clip1_output
+
+        return _execute_chained_second_clip_and_join(
+            job=job,
+            clip1_output=clip1_output,
+            half_duration=clip1_duration,
+            total_duration=total_duration,
+            resolution=resolution,
+            video_i2v_provider=video_i2v_provider,
+            on_status=on_status,
+            add_spent_gpu=add_spent_gpu,
+            touch_heartbeat=touch_heartbeat,
+        )
+
+    _run_locked_video_worker(
+        job_id,
+        session_factory=session_factory,
+        storage_service=storage_service,
+        execute_provider=_exec,
+    )
+
+
+def process_video_i2v_generation_job(
+    job_id: uuid.UUID,
+    *,
+    session_factory: sessionmaker[Session],
+    video_i2v_provider: VideoProvider,
+    storage_service: StorageService,
+    source_image_bytes: bytes,
+) -> None:
+    """
+    Execute a queued Image-to-Video job strictly one provider job at a time via
+    _VIDEO_PROVIDER_LOCK (supporting 4s single-clip and 6s/8s two-clip ffmpeg chaining).
+    """
+
+    def _exec(
+        job: GenerationJob,
+        on_status: Callable[[str], None],
+        add_spent_gpu: Callable[[int], None],
+        touch_heartbeat: Callable[[], None],
+    ) -> VideoGenerationOutput:
+        settings_dict = job.settings_json or {}
+        total_duration = int(settings_dict.get("duration_seconds") or 4)
+        resolution = str(settings_dict.get("resolution") or "480p")
+        aspect_ratio = str(settings_dict.get("aspect_ratio") or "16:9")
+
+        is_chained = total_duration in (6, 8)
+        clip1_duration = total_duration // 2 if is_chained else total_duration
+
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                delete=False, suffix=".png", prefix=f"novavideo_i2v_{job_id}_"
+            ) as tmp_file:
+                tmp_file.write(source_image_bytes)
+                tmp_path = tmp_file.name
+
+            clip1_start = time.monotonic()
+            clip1_output = video_i2v_provider.generate_image_to_video(
+                VideoGenerationInput(
+                    original_prompt=job.original_prompt,
+                    normalized_prompt=job.normalized_prompt or job.original_prompt,
+                    negative_prompt=job.negative_prompt,
+                    duration_seconds=clip1_duration,
+                    resolution=resolution,
+                    aspect_ratio=aspect_ratio,
+                    source_image_path=tmp_path,
+                ),
+                on_status=on_status,
+            )
+            gpu1 = (
+                int(clip1_output.gpu_seconds_used)
+                if clip1_output.gpu_seconds_used is not None
+                else max(1, int(round(time.monotonic() - clip1_start)))
+            )
+            add_spent_gpu(gpu1)
+        finally:
+            if tmp_path:
+                try:
+                    Path(tmp_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        if not is_chained:
+            return clip1_output
+
+        return _execute_chained_second_clip_and_join(
+            job=job,
+            clip1_output=clip1_output,
+            half_duration=clip1_duration,
+            total_duration=total_duration,
+            resolution=resolution,
+            video_i2v_provider=video_i2v_provider,
+            on_status=on_status,
+            add_spent_gpu=add_spent_gpu,
+            touch_heartbeat=touch_heartbeat,
+        )
+
+    _run_locked_video_worker(
+        job_id,
+        session_factory=session_factory,
+        storage_service=storage_service,
+        execute_provider=_exec,
+    )
 
 
 def fail_stale_jobs(
@@ -1392,7 +1973,11 @@ def fail_stale_jobs(
             timeout_seconds
             if timeout_seconds is not None
             else (
-                VIDEO_JOB_TIMEOUT_SECONDS
+                (
+                    VIDEO_CHAINED_JOB_TIMEOUT_SECONDS
+                    if isinstance(job.settings_json, dict) and job.settings_json.get("clip_chaining")
+                    else VIDEO_JOB_TIMEOUT_SECONDS
+                )
                 if job.job_type in VIDEO_JOB_TYPES
                 else IMAGE_JOB_TIMEOUT_SECONDS
             )

@@ -2,11 +2,11 @@
 
 > Zero-cost AI video and image generation SaaS platform (portfolio/resume project) built with React + Vite + TypeScript + Tailwind CSS on the frontend, FastAPI + SQLAlchemy + Alembic on the backend, Supabase (PostgreSQL, Auth, Private Storage), Cloudflare Workers AI (images), and Hugging Face ZeroGPU Spaces (video via `gradio_client`).
 
-## Current Status: Phase 6 — Text-to-Image & Text-to-Video Active
+## Current Status: Pre-Phase 9 — Image Editing, Image-to-Video & Extended 6s/8s Chaining
 
 See [docs/PHASE_CHECKLIST.md](docs/PHASE_CHECKLIST.md) for current phase progress and [docs/free_tier_limits.md](docs/free_tier_limits.md) for verified zero-cost provider limits.
 
-> **Third-Party AI Data Notice:** User prompts submitted for image or video generation are sent from the FastAPI backend to external free-tier AI inference providers — specifically **Cloudflare Workers AI** (`@cf/black-forest-labs/flux-1-schnell`, `@cf/meta/llama-3.1-8b-instruct-fast`, `@cf/meta/llama-guard-3-8b`) and the configured third-party **Hugging Face ZeroGPU Space** (`HF_VIDEO_SPACE`, currently `Upsampler/wan-2-2-14b-text-to-video`). Do not include sensitive personal or confidential data inside generation prompts. Generated outputs are saved privately to your Supabase Storage bucket (`novavideo-private`) and accessed only via short-lived signed URLs.
+> **Third-Party AI Data Notice:** User prompts and uploaded reference images submitted for image generation, image editing, or video generation are sent from the FastAPI backend to external free-tier AI inference providers — specifically **Cloudflare Workers AI** (`@cf/black-forest-labs/flux-1-schnell`, `@cf/black-forest-labs/flux-2-klein-4b`, `@cf/meta/llama-3.2-11b-vision-instruct`, `@cf/meta/llama-3.1-8b-instruct-fast`, `@cf/meta/llama-guard-3-8b`) and the configured third-party **Hugging Face ZeroGPU Spaces** (`HF_VIDEO_SPACE`, currently `Upsampler/wan-2-2-14b-text-to-video`, and `HF_I2V_SPACE`, currently `zerogpu-aoti/wan2-2-fp8da-aoti-faster`). Do not upload or include sensitive personal, confidential, or misleading real-person likeness data. Generated outputs are saved privately to your Supabase Storage bucket (`novavideo-private`) and accessed only via short-lived signed URLs.
 
 ## Project Structure
 

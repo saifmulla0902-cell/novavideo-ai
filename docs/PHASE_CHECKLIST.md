@@ -79,6 +79,22 @@
 - [x] Isolated tests in `backend/tests/test_image_editing.py` (`0` real AI calls)
 - [x] Install new requirements (`Pillow`, `python-multipart`), accept Meta Llama 3.2 Vision one-time license (`agree`), run `pytest -v` (`41 passed, 1 skipped`) + `npm run build` (`6.31s`), and verify real Image-to-Image edit live (confirmed by user)
 
+## Pre-Phase 9 Feature 2: Image-to-Video (`zerogpu-aoti/wan2-2-fp8da-aoti-faster`, 10 credits)
+- [x] Research live Wan I2V ZeroGPU Space (`zerogpu-aoti/wan2-2-fp8da-aoti-faster`: `4s @ 480p`, 16 fps, `832×480` / `480×832` / `640×640`, 60s ZeroGPU reservation at 4 steps) and obtain user approval before coding
+- [x] Add `HF_I2V_SPACE` config setting & `.env.example` placeholder, plus shared `_HuggingFaceZeroGPUBase` & `HuggingFaceWanI2VProvider` with dynamic `/generate_video` schema inspection (supports optional `end_image`)
+- [x] Implement upload validation (`PNG/JPEG/WebP`, `<= 10 MB`, EXIF strip), required rights/real-person confirmation, fail-closed vision + prompt + negative-prompt safety checks (counting CF neurons before charging credits), shared `_VIDEO_PROVIDER_LOCK`, and `daily_hf_gpu_seconds_limit` (`system_settings`)
+- [x] Unlock `Image-to-Video` tab in `VideoStudioPage.tsx` and expose `daily_hf_gpu_seconds_limit` in `AdminPanelPage.tsx`
+- [x] Run isolated backend test suite (`tests/test_video_i2v.py`, `pytest -v`) and frontend production build (`npm run build`) (confirmed by user)
+- [x] Verify 1 real Image-to-Video generation end-to-end and get user approval before Feature 3 (`6s` & `8s` videos) (confirmed by user)
+
+## Pre-Phase 9 Feature 3: Extended `6s` & `8s` Videos (`480p`: `6s = 15 credits`, `8s = 20 credits`)
+- [x] Research free running ZeroGPU Spaces (`Wan 2.2` caps at `5s`, `SkyReels-V2`/`LTX` risks) and propose two-clip chaining (`Clip 1 -> last frame -> Clip 2 -> ffmpeg join`), GPU seconds, quality risks, and Render Free `512 MB` RAM support (approved by user)
+- [x] Add `ffmpeg` media helper (`backend/app/services/video_concat_service.py` using system `ffmpeg` on Render Debian 12 + `imageio-ffmpeg` fallback, low-RAM `-c copy` concat & last-frame PNG extraction) and add `imageio-ffmpeg` to `backend/requirements.txt`
+- [x] Update provider sub-clip support (`3s`/`4s`), GPU seconds estimates (`~100s` chained T2V, `~120s` chained I2V), shared `_VIDEO_PROVIDER_LOCK` worker, mid-chain single full refund + Clip 1 GPU accounting, and `VideoStudioPage.tsx` `6s`/`8s` UI
+- [x] Write isolated tests in `backend/tests/test_video_extended.py` (`0` real AI/HF calls)
+- [ ] Install updated `requirements.txt` (`imageio-ffmpeg`), run `pytest -v`, and run `npm run build`
+- [ ] Verify 1 real `6s` (or `8s`) chained video generation end-to-end and get user approval before Phase 9
+
 ## Phase 9: Testing, Bug Fixes, Documentation
 - [ ] Pending
 

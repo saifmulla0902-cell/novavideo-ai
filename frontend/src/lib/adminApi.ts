@@ -31,6 +31,8 @@ export interface AdminOverviewResponse {
   daily_video_limit: number;
   daily_cf_neurons_used?: number;
   daily_cf_neuron_limit?: number;
+  daily_hf_gpu_seconds_used?: number;
+  daily_hf_gpu_seconds_limit?: number;
   video_worker_busy: boolean;
   providers: AdminProviderStatusOut[];
 }
@@ -99,6 +101,8 @@ export interface AdminSystemLimitsOut {
   daily_video_generation_limit: number;
   daily_cf_neuron_limit?: number;
   daily_cf_neurons_used?: number;
+  daily_hf_gpu_seconds_limit?: number;
+  daily_hf_gpu_seconds_used?: number;
   per_user_storage_cap_bytes: number;
 }
 
@@ -243,6 +247,7 @@ export async function updateAdminLimits(
     daily_image_generation_limit?: number;
     daily_video_generation_limit?: number;
     daily_cf_neuron_limit?: number;
+    daily_hf_gpu_seconds_limit?: number;
     per_user_storage_cap_bytes?: number;
   },
 ): Promise<AdminSettingsResponse> {

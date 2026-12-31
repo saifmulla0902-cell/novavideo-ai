@@ -5,8 +5,9 @@ from pathlib import Path
 import time
 from typing import Any
 
-from gradio_client import Client
+from gradio_client import Client, handle_file
 import httpx
+from PIL import Image
 
 from app.core.config import Settings
 from app.providers.base import (
@@ -53,23 +54,21 @@ DEFAULT_NEGATIVE_PROMPT = (
 )
 
 
-class HuggingFaceWanVideoProvider(VideoProvider):
-    """
-    Hugging Face ZeroGPU Wan-family Text-to-Video provider powered by gradio_client.
-    Space ID is read dynamically from Settings.HF_VIDEO_SPACE (.env) so it can be swapped
-    without code changes. Never prints or leaks HF_TOKEN.
-    """
+class _HuggingFaceZeroGPUBase(VideoProvider):
+    """Shared Hugging Face ZeroGPU Gradio runtime, validation, polling, and cleanup logic."""
 
     def __init__(
         self,
-        settings: Settings,
         *,
+        hf_token: str,
+        space_id: str,
+        timeout_seconds: int,
         http_client: httpx.Client | None = None,
         gradio_client_factory: Callable[[str, str], Any] | None = None,
     ) -> None:
-        self._hf_token = (settings.HF_TOKEN or "").strip()
-        self._space_id = (settings.HF_VIDEO_SPACE or "").strip()
-        self._timeout_seconds = max(60, int(settings.HF_VIDEO_TIMEOUT_SECONDS))
+        self._hf_token = (hf_token or "").strip()
+        self._space_id = (space_id or "").strip()
+        self._timeout_seconds = max(60, int(timeout_seconds))
         self._http_client = http_client
         self._gradio_client_factory = gradio_client_factory
 
@@ -83,23 +82,6 @@ class HuggingFaceWanVideoProvider(VideoProvider):
 
     def is_configured(self) -> bool:
         return bool(self._hf_token and self._space_id)
-
-    def capabilities(self) -> VideoCapabilities:
-        # Verified against live Upsampler/wan-2-2-14b-text-to-video app.py:
-        # - FIXED_FPS = 16, MAX_FRAMES_MODEL = 80 -> max 5.0s -> 4s cleanly supported (6s/8s unsupported)
-        # - Resolution band: 480p only (832x480, 480x832, 640x640); 720p unsupported
-        # - Negative prompt supported; ~39-40s ZeroGPU reservation at 4 steps
-        return VideoCapabilities(
-            provider_name=self.provider_name,
-            model_id=self.model_id,
-            supported_durations=(4,),
-            supported_resolutions=("480p",),
-            supported_aspect_ratios=("16:9", "9:16", "1:1"),
-            supports_image_to_video=False,
-            supports_negative_prompt=True,
-            max_prompt_length=1500,
-            estimated_gpu_seconds=40,
-        )
 
     def _require_configured(self) -> None:
         if not self.is_configured():
@@ -161,8 +143,7 @@ class HuggingFaceWanVideoProvider(VideoProvider):
         except Exception as exc:
             raise _classify_gradio_error(exc, self._space_id, self._hf_token) from exc
 
-    def _validate_and_resolve_aspect_choice(self, client: Any, aspect_ratio: str) -> tuple[str, int, int]:
-        expected_choice, width, height = ASPECT_RATIO_SPECS[aspect_ratio]
+    def _fetch_generate_video_params(self, client: Any) -> list[dict[str, Any]]:
         try:
             api_info = client.view_api(all_endpoints=False, print_info=False, return_format="dict")
         except Exception as exc:
@@ -173,87 +154,15 @@ class HuggingFaceWanVideoProvider(VideoProvider):
             raise ProviderExecutionError(
                 f"Video Space '{self._space_id}' changed its API and no longer exposes /generate_video."
             )
+        raw_params = named["/generate_video"].get("parameters") or []
+        return [p for p in raw_params if isinstance(p, dict)]
 
-        params = named["/generate_video"].get("parameters") or []
-        param_names = {
-            (p.get("parameter_name") or p.get("label") or "").strip().lower()
-            for p in params
-            if isinstance(p, dict)
-        }
-        required_subset = {"prompt", "aspect_ratio", "duration_seconds"}
-        if not required_subset.issubset(param_names):
-            raise ProviderExecutionError(
-                f"Video Space '{self._space_id}' updated its /generate_video parameters and requires API alignment."
-            )
-
-        for p in params:
-            if not isinstance(p, dict):
-                continue
-            if (p.get("parameter_name") or "").strip().lower() == "aspect_ratio":
-                ptype = p.get("type")
-                choices = ptype.get("enum") if isinstance(ptype, dict) else None
-                if isinstance(choices, list) and choices:
-                    if expected_choice in choices:
-                        return expected_choice, width, height
-                    matched = next((c for c in choices if str(c).startswith(aspect_ratio)), None)
-                    if matched is not None:
-                        return str(matched), width, height
-                    raise ProviderExecutionError(
-                        f"Video Space '{self._space_id}' does not support aspect ratio {aspect_ratio}."
-                    )
-        return expected_choice, width, height
-
-    def generate_video(
+    def _await_gradio_video(
         self,
-        request: VideoGenerationInput,
+        gradio_job: Any,
         *,
         on_status: Callable[[str], None] | None = None,
-    ) -> VideoGenerationOutput:
-        self._require_configured()
-        caps = self.capabilities()
-
-        if request.duration_seconds not in caps.supported_durations:
-            raise ProviderExecutionError(
-                f"Connected model supports durations {caps.supported_durations} seconds only."
-            )
-        if request.resolution not in caps.supported_resolutions:
-            raise ProviderExecutionError(
-                f"Connected model supports resolutions {caps.supported_resolutions} only."
-            )
-        if request.aspect_ratio not in caps.supported_aspect_ratios:
-            raise ProviderExecutionError(
-                f"Connected model supports aspect ratios {caps.supported_aspect_ratios} only."
-            )
-
-        self._check_space_runtime()
-        client = self._create_gradio_client()
-        aspect_choice, width, height = self._validate_and_resolve_aspect_choice(
-            client, request.aspect_ratio
-        )
-
-        prompt_text = request.normalized_prompt.strip()[: caps.max_prompt_length]
-        neg_prompt = (
-            request.negative_prompt.strip()[:1000]
-            if request.negative_prompt and request.negative_prompt.strip()
-            else DEFAULT_NEGATIVE_PROMPT
-        )
-
-        try:
-            gradio_job = client.submit(
-                prompt=prompt_text,
-                aspect_ratio=aspect_choice,
-                steps=4,
-                negative_prompt=neg_prompt,
-                duration_seconds=float(request.duration_seconds),
-                guidance_scale=1,
-                guidance_scale_2=1,
-                seed=42,
-                randomize_seed=True,
-                api_name="/generate_video",
-            )
-        except Exception as exc:
-            raise _classify_gradio_error(exc, self._space_id, self._hf_token) from exc
-
+    ) -> bytes:
         deadline = time.monotonic() + self._timeout_seconds
         processing_reported = False
         while not gradio_job.done():
@@ -293,6 +202,133 @@ class HuggingFaceWanVideoProvider(VideoProvider):
 
         if len(video_bytes) < 1024 or (b"ftyp" not in video_bytes[:64]):
             raise ProviderExecutionError("Video Space returned empty or invalid MP4 video bytes.")
+        return video_bytes
+
+
+class HuggingFaceWanVideoProvider(_HuggingFaceZeroGPUBase):
+    """
+    Hugging Face ZeroGPU Wan-family Text-to-Video provider powered by gradio_client.
+    Space ID is read dynamically from Settings.HF_VIDEO_SPACE (.env) so it can be swapped
+    without code changes. Never prints or leaks HF_TOKEN.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        http_client: httpx.Client | None = None,
+        gradio_client_factory: Callable[[str, str], Any] | None = None,
+    ) -> None:
+        super().__init__(
+            hf_token=settings.HF_TOKEN or "",
+            space_id=settings.HF_VIDEO_SPACE or "",
+            timeout_seconds=int(settings.HF_VIDEO_TIMEOUT_SECONDS),
+            http_client=http_client,
+            gradio_client_factory=gradio_client_factory,
+        )
+
+    def supports_clip_chaining(self) -> bool:
+        return True
+
+    def capabilities(self) -> VideoCapabilities:
+        # Verified against live Upsampler/wan-2-2-14b-text-to-video app.py:
+        # - FIXED_FPS = 16, MAX_FRAMES_MODEL = 80 -> max 5.0s -> 4s cleanly supported (6s/8s unsupported)
+        # - Resolution band: 480p only (832x480, 480x832, 640x640); 720p unsupported
+        # - Negative prompt supported; ~39-40s ZeroGPU reservation at 4 steps
+        return VideoCapabilities(
+            provider_name=self.provider_name,
+            model_id=self.model_id,
+            supported_durations=(4,),
+            supported_resolutions=("480p",),
+            supported_aspect_ratios=("16:9", "9:16", "1:1"),
+            supports_image_to_video=False,
+            supports_negative_prompt=True,
+            max_prompt_length=1500,
+            estimated_gpu_seconds=40,
+        )
+
+    def _validate_and_resolve_aspect_choice(self, client: Any, aspect_ratio: str) -> tuple[str, int, int]:
+        expected_choice, width, height = ASPECT_RATIO_SPECS[aspect_ratio]
+        params = self._fetch_generate_video_params(client)
+        param_names = {
+            (p.get("parameter_name") or p.get("label") or "").strip().lower()
+            for p in params
+        }
+        required_subset = {"prompt", "aspect_ratio", "duration_seconds"}
+        if not required_subset.issubset(param_names):
+            raise ProviderExecutionError(
+                f"Video Space '{self._space_id}' updated its /generate_video parameters and requires API alignment."
+            )
+
+        for p in params:
+            if (p.get("parameter_name") or "").strip().lower() == "aspect_ratio":
+                ptype = p.get("type")
+                choices = ptype.get("enum") if isinstance(ptype, dict) else None
+                if isinstance(choices, list) and choices:
+                    if expected_choice in choices:
+                        return expected_choice, width, height
+                    matched = next((c for c in choices if str(c).startswith(aspect_ratio)), None)
+                    if matched is not None:
+                        return str(matched), width, height
+                    raise ProviderExecutionError(
+                        f"Video Space '{self._space_id}' does not support aspect ratio {aspect_ratio}."
+                    )
+        return expected_choice, width, height
+
+    def generate_video(
+        self,
+        request: VideoGenerationInput,
+        *,
+        on_status: Callable[[str], None] | None = None,
+    ) -> VideoGenerationOutput:
+        self._require_configured()
+        caps = self.capabilities()
+
+        if request.duration_seconds not in (3, 4):
+            raise ProviderExecutionError(
+                f"Connected model supports single-clip durations {caps.supported_durations} seconds (or 3s sub-clips for 6s chaining)."
+            )
+        if request.resolution not in caps.supported_resolutions:
+            raise ProviderExecutionError(
+                f"Connected model supports resolutions {caps.supported_resolutions} only."
+            )
+        if request.aspect_ratio not in caps.supported_aspect_ratios:
+            raise ProviderExecutionError(
+                f"Connected model supports aspect ratios {caps.supported_aspect_ratios} only."
+            )
+
+        self._check_space_runtime()
+        client = self._create_gradio_client()
+        aspect_choice, width, height = self._validate_and_resolve_aspect_choice(
+            client, request.aspect_ratio
+        )
+
+        prompt_text = request.normalized_prompt.strip()[: caps.max_prompt_length]
+        neg_prompt = (
+            request.negative_prompt.strip()[:1000]
+            if request.negative_prompt and request.negative_prompt.strip()
+            else DEFAULT_NEGATIVE_PROMPT
+        )
+
+        infer_start = time.monotonic()
+        try:
+            gradio_job = client.submit(
+                prompt=prompt_text,
+                aspect_ratio=aspect_choice,
+                steps=4,
+                negative_prompt=neg_prompt,
+                duration_seconds=float(request.duration_seconds),
+                guidance_scale=1,
+                guidance_scale_2=1,
+                seed=42,
+                randomize_seed=True,
+                api_name="/generate_video",
+            )
+        except Exception as exc:
+            raise _classify_gradio_error(exc, self._space_id, self._hf_token) from exc
+
+        video_bytes = self._await_gradio_video(gradio_job, on_status=on_status)
+        actual_gpu_seconds = max(1, int(round(time.monotonic() - infer_start)))
 
         return VideoGenerationOutput(
             video_bytes=video_bytes,
@@ -304,6 +340,155 @@ class HuggingFaceWanVideoProvider(VideoProvider):
             aspect_ratio=request.aspect_ratio,
             provider_name=self.provider_name,
             model_name=self._space_id,
+            gpu_seconds_used=actual_gpu_seconds,
+        )
+
+
+def _predict_wan_i2v_geometry(image_path: str) -> tuple[str, int, int]:
+    """Match Wan 2.2 ZeroGPU I2V aspect snapping (640x640, 832x480, or 480x832)."""
+    with Image.open(image_path) as img:
+        w, h = img.size
+    if max(w, h) <= 0:
+        return "1:1", 640, 640
+    if abs(w - h) / max(w, h) <= 0.15:
+        return "1:1", 640, 640
+    if w > h:
+        return "16:9", 832, 480
+    return "9:16", 480, 832
+
+
+class HuggingFaceWanI2VProvider(_HuggingFaceZeroGPUBase):
+    """
+    Hugging Face ZeroGPU Wan 2.2 Image-to-Video provider powered by gradio_client.
+    Space ID is configured dynamically via Settings.HF_I2V_SPACE (.env).
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        http_client: httpx.Client | None = None,
+        gradio_client_factory: Callable[[str, str], Any] | None = None,
+    ) -> None:
+        super().__init__(
+            hf_token=settings.HF_TOKEN or "",
+            space_id=settings.HF_I2V_SPACE or "",
+            timeout_seconds=int(settings.HF_VIDEO_TIMEOUT_SECONDS),
+            http_client=http_client,
+            gradio_client_factory=gradio_client_factory,
+        )
+
+    def supports_clip_chaining(self) -> bool:
+        return True
+
+    def i2v_capabilities(self) -> VideoCapabilities:
+        # Verified against live zerogpu-aoti/wan2-2-fp8da-aoti-faster & Upsampler I2V:
+        # - FIXED_FPS = 16, MAX_FRAMES_MODEL = 80 (5.0s max) -> 4s @ 480p natively supported
+        # - Resolution band: 480p (auto aspect 832x480, 480x832, or 640x640 from input image)
+        # - @spaces.GPU(duration=steps*15) -> 60s reservation at steps=4
+        return VideoCapabilities(
+            provider_name=self.provider_name,
+            model_id=self.model_id,
+            supported_durations=(4,),
+            supported_resolutions=("480p",),
+            supported_aspect_ratios=("16:9", "9:16", "1:1"),
+            supports_image_to_video=True,
+            supports_negative_prompt=True,
+            max_prompt_length=1500,
+            estimated_gpu_seconds=60,
+        )
+
+    def capabilities(self) -> VideoCapabilities:
+        return self.i2v_capabilities()
+
+    def _inspect_i2v_endpoint(self, client: Any) -> set[str]:
+        params = self._fetch_generate_video_params(client)
+        param_names = {
+            (p.get("parameter_name") or p.get("label") or "").strip().lower()
+            for p in params
+        }
+        required_subset = {"input_image", "prompt", "duration_seconds"}
+        if not required_subset.issubset(param_names):
+            raise ProviderExecutionError(
+                f"Image-to-Video Space '{self._space_id}' updated its /generate_video parameters and requires API alignment."
+            )
+        return param_names
+
+    def generate_video(
+        self,
+        request: VideoGenerationInput,
+        *,
+        on_status: Callable[[str], None] | None = None,
+    ) -> VideoGenerationOutput:
+        raise ProviderExecutionError("Use generate_image_to_video for Image-to-Video requests.")
+
+    def generate_image_to_video(
+        self,
+        request: VideoGenerationInput,
+        *,
+        on_status: Callable[[str], None] | None = None,
+    ) -> VideoGenerationOutput:
+        self._require_configured()
+        caps = self.i2v_capabilities()
+
+        if request.duration_seconds not in (3, 4):
+            raise ProviderExecutionError(
+                f"Connected model supports single-clip durations {caps.supported_durations} seconds (or 3s sub-clips for 6s chaining)."
+            )
+        if request.resolution not in caps.supported_resolutions:
+            raise ProviderExecutionError(
+                f"Connected model supports resolutions {caps.supported_resolutions} only."
+            )
+        if not request.source_image_path or not Path(request.source_image_path).is_file():
+            raise ProviderExecutionError("Prepared source image file is missing for Image-to-Video.")
+
+        aspect_ratio, width, height = _predict_wan_i2v_geometry(request.source_image_path)
+        self._check_space_runtime()
+        client = self._create_gradio_client()
+        param_names = self._inspect_i2v_endpoint(client)
+
+        prompt_text = request.normalized_prompt.strip()[: caps.max_prompt_length]
+        neg_prompt = (
+            request.negative_prompt.strip()[:1000]
+            if request.negative_prompt and request.negative_prompt.strip()
+            else DEFAULT_NEGATIVE_PROMPT
+        )
+
+        submit_kwargs: dict[str, Any] = {
+            "input_image": handle_file(request.source_image_path),
+            "prompt": prompt_text,
+            "steps": 4,
+            "negative_prompt": neg_prompt,
+            "duration_seconds": float(request.duration_seconds),
+            "guidance_scale": 1,
+            "guidance_scale_2": 1,
+            "seed": 42,
+            "randomize_seed": True,
+            "api_name": "/generate_video",
+        }
+        if "end_image" in param_names:
+            submit_kwargs["end_image"] = None
+
+        infer_start = time.monotonic()
+        try:
+            gradio_job = client.submit(**submit_kwargs)
+        except Exception as exc:
+            raise _classify_gradio_error(exc, self._space_id, self._hf_token) from exc
+
+        video_bytes = self._await_gradio_video(gradio_job, on_status=on_status)
+        actual_gpu_seconds = max(1, int(round(time.monotonic() - infer_start)))
+
+        return VideoGenerationOutput(
+            video_bytes=video_bytes,
+            mime_type="video/mp4",
+            file_extension="mp4",
+            width=width,
+            height=height,
+            duration_seconds=float(request.duration_seconds),
+            aspect_ratio=aspect_ratio,
+            provider_name=self.provider_name,
+            model_name=self._space_id,
+            gpu_seconds_used=actual_gpu_seconds,
         )
 
 

@@ -177,7 +177,7 @@ export function DashboardPage() {
           <div>
             <h2 className="text-base font-semibold text-zinc-100">Quick Creation Shortcuts</h2>
             <p className="mt-1 text-xs text-zinc-400">
-              Text-to-Video, Text-to-Image, and Image Editing are live; I2V launches next.
+              Text-to-Video, Image-to-Video, Text-to-Image, and Image Editing are live.
             </p>
           </div>
           <span className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-medium text-indigo-300">

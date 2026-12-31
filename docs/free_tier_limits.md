@@ -58,7 +58,17 @@ All limits below were verified from official provider documentation before imple
     - Negative prompt: Supported.
   - **Estimated ZeroGPU Consumption per Video:** `@spaces.GPU(duration=get_duration)` reserves **~39–40 seconds** per `4s` `480p` video at 4 steps (~7 videos max per 300s free daily quota).
   - **Actual Observed End-to-End Test Timing (Phase 6 Live Run):** Job `98a8a976-92cf-449b-9c79-6cb595e1d6f7` (`4s`, `480p`, `16:9` `832×480` on `Upsampler/wan-2-2-14b-text-to-video`) completed end-to-end (including ZeroGPU queue wait + inference + private Supabase MP4 upload) in **`62.68s` (`62,676 ms`)** with MP4 size **`334,949 bytes`** (`~327 KB`).
-  - **NovaVideo AI Guardrails:** App-wide `daily_video_generation_limit` stays at **`5` videos/day** in `system_settings` (~200s max GPU reservation), concurrency strictly capped to **1 active video provider job** at a time, and Space ID configurable via `HF_VIDEO_SPACE` in `backend/.env`.
+- **Verified Live Image-to-Video Space (`zerogpu-aoti/wan2-2-fp8da-aoti-faster`, compatible with `Upsampler/wan-2-2-14b-image-to-video`):**
+  - Model: `Wan-AI/Wan2.2-I2V-A14B` + 4-step Lightning LoRA + FP8 AoTI (`hw=zero-a10g`).
+  - Endpoint: `/generate_video` (`input_image`, `prompt`, `steps=4`, `negative_prompt`, `duration_seconds`, `guidance_scale`, `guidance_scale_2`, `seed`, `randomize_seed`; optional `end_image=None` when exposed by the Space).
+  - Supported settings verified from live `app.py` & `gradio_client.view_api()`:
+    - Duration: `MIN_FRAMES_MODEL=8` (`0.5s`) to `MAX_FRAMES_MODEL=80` (`5.0s`) @ `16 fps` -> NovaVideo AI exposes **`4 seconds`** (`480p`) matching `video_4s_480p` (**10 video credits**).
+    - Dimensions: `480p` band (`MIN_DIM=480`, `MAX_DIM=832`, `SQUARE_DIM=640`), auto-matched from uploaded image aspect ratio (`832×480`, `480×832`, `640×640`).
+    - ZeroGPU Reservation: `@spaces.GPU(duration=steps*15)` reserves **`60 seconds`** at `steps=4` (~5 I2V clips max per 300s free daily quota).
+  - **NovaVideo AI Guardrails:** App-wide `daily_video_generation_limit` stays at **`5` videos/day** AND `daily_hf_gpu_seconds_limit` defaults to **`300` seconds/day** in `system_settings` (actual elapsed GPU seconds recorded per run), uploaded images (`<= 10 MB`, `PNG`/`JPEG`/`WebP`) are EXIF-stripped and fail-closed safety checked (`@cf/meta/llama-3.2-11b-vision-instruct` + `@cf/meta/llama-guard-3-8b` + translation neurons counted), concurrency strictly capped to **1 active video provider job** across T2V + I2V (`_VIDEO_PROVIDER_LOCK`), and Space IDs configurable via `HF_VIDEO_SPACE` and `HF_I2V_SPACE` in `backend/.env`.
+- **Extended `6s` (`15` credits) & `8s` (`20` credits) `480p` Chaining Strategy (No Looping / No Slow-Down):**
+  - Wan 2.2 ZeroGPU Spaces hard-cap single clips at `80` frames (`5.0s` @ `16 fps`), so `6s` (`3s + 3s`) and `8s` (`4s + 4s`) extract Clip 1's last frame via `ffmpeg`, pass it into Clip 2 (I2V), and join both real MP4 streams via `ffmpeg -f concat -safe 0 -c copy` (stream copy, ~20–40 MB RAM — well within Render Free's **512 MB RAM** limit; Render's Debian 12 Native Python Runtime preinstalls `ffmpeg` globally, with `imageio-ffmpeg` fallback for local Windows).
+  - ZeroGPU consumption per chained video: **~100 GPU seconds** (T2V Clip 1 `~40s` + I2V Clip 2 `60s`) or **~120 GPU seconds** (I2V Clip 1 `60s` + I2V Clip 2 `60s`), allowing ~3 chained clips/day within the 300s free limit. If Clip 2 fails mid-chain, 100% of credits are refunded once while consumed Clip 1 GPU seconds are accurately logged.
 
 ---
 

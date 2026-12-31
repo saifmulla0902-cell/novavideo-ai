@@ -10,34 +10,32 @@ import {
   FolderKanban,
   Globe,
   RefreshCw,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Upload,
   Video,
   X,
 } from "lucide-react";
-import {
-  ComingSoonBadge,
-  DisabledActionButton,
-  EmptyStateCard,
-  PageHeader,
-  SurfaceCard,
-} from "../components/ui";
+import { EmptyStateCard, PageHeader, SurfaceCard } from "../components/ui";
 import { GenerationProgressPanel } from "../components/GenerationProgressPanel";
 import { useAuth } from "../context/AuthContext";
 import {
   analyzePromptText,
   cancelGenerationJob,
   createVideoGeneration,
+  createVideoI2VGeneration,
   fetchGenerationsHistory,
   fetchGenerationQuote,
   fetchGenerationStatus,
   fetchMediaDownloadUrl,
   fetchVideoCapabilities,
+  fetchVideoI2VCapabilities,
   type GenerationJobOut,
   type PromptAnalysisResponse,
   type QuoteResponse,
   type VideoCapabilitiesResponse,
+  type VideoI2VCapabilitiesResponse,
 } from "../lib/api";
 import { fetchProjects, type ProjectOut } from "../lib/projectsApi";
 import { formatBytes } from "../lib/format";
@@ -80,6 +78,12 @@ export function VideoStudioPage() {
   const [idempotencyKey, setIdempotencyKey] = useState(() => generateIdempotencyKey());
 
   const [capabilities, setCapabilities] = useState<VideoCapabilitiesResponse | null>(null);
+  const [i2vCapabilities, setI2VCapabilities] = useState<VideoI2VCapabilitiesResponse | null>(null);
+  const [loadingCaps, setLoadingCaps] = useState(false);
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadPreviewUrl, setUploadPreviewUrl] = useState<string | null>(null);
+  const [confirmImageRights, setConfirmImageRights] = useState(false);
+
   const [quote, setQuote] = useState<QuoteResponse | null>(null);
   const [analysis, setAnalysis] = useState<PromptAnalysisResponse | null>(null);
   const [analyzingPrompt, setAnalyzingPrompt] = useState(false);
@@ -92,57 +96,98 @@ export function VideoStudioPage() {
   const [projects, setProjects] = useState<ProjectOut[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
 
+  useEffect(() => {
+    return () => {
+      if (uploadPreviewUrl) {
+        URL.revokeObjectURL(uploadPreviewUrl);
+      }
+    };
+  }, [uploadPreviewUrl]);
+
   const loadCapabilitiesAndResume = useCallback(async () => {
     if (!accessToken) return;
-    try {
-      const [caps, latestHistory, projectRes] = await Promise.all([
-        fetchVideoCapabilities(accessToken),
-        fetchGenerationsHistory(accessToken, { media_type: "video", limit: 1 }),
-        fetchProjects(accessToken),
-      ]);
-      setCapabilities(caps);
-      setProjects(projectRes.items);
-      setSelectedProjectId((prev) => {
-        if (prev && projectRes.items.some((p) => p.id === prev)) return prev;
-        return (
-          projectRes.items.find((p) => p.is_default)?.id ?? projectRes.items[0]?.id ?? ""
-        );
-      });
-      if (caps.supported_durations.length > 0) {
-        setDurationSeconds(caps.supported_durations[0]);
-      }
-      if (caps.supported_resolutions.length > 0) {
-        setResolution(caps.supported_resolutions[0]);
-      }
-      if (caps.supported_aspect_ratios.length > 0) {
-        setAspectRatio((prev) =>
-          caps.supported_aspect_ratios.includes(prev) ? prev : caps.supported_aspect_ratios[0],
-        );
-      }
-      if (latestHistory.items.length > 0) {
-        const latest = latestHistory.items[0];
-        if (IN_FLIGHT_STATUSES.has(latest.status) || latest.media) {
-          setActiveJob((prev) => prev ?? latest);
+    setLoadingCaps(true);
+    setErrorMsg(null);
+
+    const t2vPromise = fetchVideoCapabilities(accessToken)
+      .then((caps) => {
+        setCapabilities(caps);
+        if (caps.supported_durations.length > 0) {
+          setDurationSeconds((prev) =>
+            caps.supported_durations.includes(prev) ? prev : caps.supported_durations[0],
+          );
         }
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to load video capabilities.");
-    }
+        if (caps.supported_resolutions.length > 0) {
+          setResolution(caps.supported_resolutions[0]);
+        }
+        if (caps.supported_aspect_ratios.length > 0) {
+          setAspectRatio((prev) =>
+            caps.supported_aspect_ratios.includes(prev) ? prev : caps.supported_aspect_ratios[0],
+          );
+        }
+      })
+      .catch((err: unknown) => {
+        setErrorMsg(err instanceof Error ? err.message : "Failed to load video capabilities.");
+      });
+
+    const i2vPromise = fetchVideoI2VCapabilities(accessToken)
+      .then((i2vCaps) => {
+        setI2VCapabilities(i2vCaps);
+      })
+      .catch(() => {
+        // Optional secondary endpoint error handled when switching to I2V tab
+      });
+
+    const historyPromise = fetchGenerationsHistory(accessToken, { media_type: "video", limit: 1 })
+      .then((latestHistory) => {
+        if (latestHistory.items.length > 0) {
+          const latest = latestHistory.items[0];
+          if (IN_FLIGHT_STATUSES.has(latest.status) || latest.media) {
+            setActiveJob((prev) => prev ?? latest);
+          }
+        }
+      })
+      .catch(() => {
+        // Non-blocking history lookup
+      });
+
+    const projectsPromise = fetchProjects(accessToken)
+      .then((projectRes) => {
+        setProjects(projectRes.items);
+        setSelectedProjectId((prev) => {
+          if (prev && projectRes.items.some((p) => p.id === prev)) return prev;
+          return (
+            projectRes.items.find((p) => p.is_default)?.id ?? projectRes.items[0]?.id ?? ""
+          );
+        });
+      })
+      .catch(() => {
+        // Default project fallback remains active
+      });
+
+    await Promise.all([t2vPromise, i2vPromise, historyPromise, projectsPromise]);
+    setLoadingCaps(false);
   }, [accessToken]);
 
   const loadQuote = useCallback(async () => {
     if (!accessToken) return;
+    setQuote(null);
     try {
       const res = await fetchGenerationQuote(accessToken, {
         media_type: "video",
         duration_seconds: durationSeconds as 4 | 6 | 8,
         resolution: resolution as "480p" | "720p",
+        job_type: mode === "i2v" ? "image_to_video" : "text_to_video",
       });
       setQuote(res);
-    } catch {
-      // Surfacing occurs on generate / capabilities
+    } catch (err) {
+      if (err instanceof Error && /failed to fetch/i.test(err.message)) {
+        setErrorMsg(
+          "Cannot reach backend API (http://127.0.0.1:8000). Check that uvicorn is running.",
+        );
+      }
     }
-  }, [accessToken, durationSeconds, resolution]);
+  }, [accessToken, durationSeconds, mode, resolution]);
 
   useEffect(() => {
     void loadCapabilitiesAndResume();
@@ -192,10 +237,77 @@ export function VideoStudioPage() {
     }
   };
 
+  const handleFileSelected = (file: File | null) => {
+    setErrorMsg(null);
+    if (!file) {
+      if (uploadPreviewUrl) URL.revokeObjectURL(uploadPreviewUrl);
+      setUploadFile(null);
+      setUploadPreviewUrl(null);
+      return;
+    }
+
+    const allowedTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
+    if (!allowedTypes.has(file.type)) {
+      setErrorMsg("Unsupported file type. Please upload a PNG, JPEG, or WebP image.");
+      return;
+    }
+    const maxBytes = i2vCapabilities?.max_input_bytes ?? 10 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      setErrorMsg("Uploaded image exceeds the 10 MB size limit.");
+      return;
+    }
+
+    if (uploadPreviewUrl) URL.revokeObjectURL(uploadPreviewUrl);
+    setUploadFile(file);
+    setUploadPreviewUrl(URL.createObjectURL(file));
+    setIdempotencyKey(generateIdempotencyKey());
+  };
+
   const handleGenerate = async () => {
-    if (!accessToken || mode !== "t2v") return;
+    if (!accessToken) return;
     if (prompt.trim().length < 3) {
       setErrorMsg("Prompt must be at least 3 characters long.");
+      return;
+    }
+
+    if (mode === "i2v") {
+      if (!uploadFile) {
+        setErrorMsg("Please upload a source PNG, JPEG, or WebP image to animate.");
+        return;
+      }
+      if (!confirmImageRights) {
+        setErrorMsg(
+          "Please confirm you have permission to use this image and will not create misleading content of real people.",
+        );
+        return;
+      }
+
+      setSubmitting(true);
+      setErrorMsg(null);
+      try {
+        const created = await createVideoI2VGeneration(
+          accessToken,
+          {
+            imageFile: uploadFile,
+            prompt: prompt.trim(),
+            negative_prompt: negativePrompt.trim() ? negativePrompt.trim() : null,
+            duration_seconds: durationSeconds,
+            resolution,
+            confirm_image_rights: confirmImageRights,
+            project_id: selectedProjectId || userState?.default_project?.id || null,
+          },
+          idempotencyKey,
+        );
+        setActiveJob(created.job);
+        await refreshUserState();
+        await loadQuote();
+        await loadCapabilitiesAndResume();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : "Could not enqueue Image-to-Video generation.");
+        setIdempotencyKey(generateIdempotencyKey());
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
 
@@ -217,6 +329,7 @@ export function VideoStudioPage() {
       setActiveJob(created.job);
       await refreshUserState();
       await loadQuote();
+      await loadCapabilitiesAndResume();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Could not enqueue video generation.");
       setIdempotencyKey(generateIdempotencyKey());
@@ -263,20 +376,25 @@ export function VideoStudioPage() {
   };
 
   const videoWallet = userState?.wallets.video;
-  const providerReady = capabilities?.is_configured ?? false;
+  const activeCaps = mode === "i2v" ? i2vCapabilities : capabilities;
+  const expectedPricingKey = `video_${durationSeconds}s_${resolution}`;
+  const activeQuote = quote && quote.pricing_key === expectedPricingKey ? quote : null;
+  const fallbackCost = durationSeconds === 8 ? 20 : durationSeconds === 6 ? 15 : 10;
+  const providerReady = activeCaps?.is_configured ?? false;
   const disableSubmit =
     submitting ||
     isJobInFlight ||
     !providerReady ||
     prompt.trim().length < 3 ||
-    (quote ? !quote.can_afford || !quote.quota_available : false);
+    (mode === "i2v" && (!uploadFile || !confirmImageRights)) ||
+    (activeQuote ? !activeQuote.can_afford || !activeQuote.quota_available : false);
 
   return (
     <div className="space-y-6">
       <PageHeader
         eyebrow="Studio"
         title="Video Studio"
-        description="Generate AI MP4 videos from multilingual prompts on Hugging Face ZeroGPU with persistent queue tracking and private cloud saving."
+        description="Generate AI MP4 videos from prompts or starting images on Hugging Face ZeroGPU with fail-closed safety and private cloud saving."
         actions={
           <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900/90 px-3 py-1 text-xs text-zinc-200">
             <Coins className="h-3.5 w-3.5 text-indigo-400" />
@@ -290,7 +408,11 @@ export function VideoStudioPage() {
       <div className="inline-flex rounded-xl border border-zinc-800 bg-zinc-900/80 p-1">
         <button
           type="button"
-          onClick={() => setMode("t2v")}
+          onClick={() => {
+            setMode("t2v");
+            setErrorMsg(null);
+            setIdempotencyKey(generateIdempotencyKey());
+          }}
           className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-medium transition sm:text-sm ${
             mode === "t2v"
               ? "bg-zinc-800 text-zinc-50 shadow-xs"
@@ -302,29 +424,31 @@ export function VideoStudioPage() {
         </button>
         <button
           type="button"
-          onClick={() => setMode("i2v")}
+          onClick={() => {
+            setMode("i2v");
+            setErrorMsg(null);
+            setIdempotencyKey(generateIdempotencyKey());
+          }}
           className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-medium transition sm:text-sm ${
             mode === "i2v"
               ? "bg-zinc-800 text-zinc-50 shadow-xs"
               : "text-zinc-400 hover:text-zinc-100"
           }`}
         >
-          <Upload className="h-4 w-4" />
+          <Upload className="h-4 w-4 text-indigo-400" />
           <span>Image-to-Video</span>
-          <span className="rounded-full border border-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-400">
-            Soon
-          </span>
         </button>
       </div>
 
-      {capabilities && !capabilities.is_configured && (
+      {activeCaps && !activeCaps.is_configured && (
         <div className="flex items-start gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-200">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
           <div>
-            <p className="font-semibold">{capabilities.provider_message}</p>
+            <p className="font-semibold">{activeCaps.provider_message}</p>
             <p className="mt-1 text-amber-200/80">
-              Set <code className="font-mono">HF_TOKEN</code> and{" "}
-              <code className="font-mono">HF_VIDEO_SPACE</code> in{" "}
+              Ensure <code className="font-mono">HF_TOKEN</code>,{" "}
+              <code className="font-mono">{mode === "i2v" ? "HF_I2V_SPACE" : "HF_VIDEO_SPACE"}</code>
+              {mode === "i2v" ? ", and Cloudflare vision safety credentials" : ""} are set in{" "}
               <code className="font-mono">backend/.env</code> and restart the backend server.
             </p>
           </div>
@@ -345,37 +469,81 @@ export function VideoStudioPage() {
             <h2 className="text-sm font-semibold text-zinc-100">
               {mode === "t2v" ? "Text-to-Video Controls" : "Image-to-Video Controls"}
             </h2>
-            {mode === "i2v" ? (
-              <ComingSoonBadge label="Phase 7 · Coming soon" />
-            ) : (
-              <span className="truncate rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-                {capabilities?.model_id || "Wan2.2 ZeroGPU"}
-              </span>
-            )}
+            <span className="truncate rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+              {mode === "i2v"
+                ? i2vCapabilities?.model_id || "zerogpu-aoti/wan2-2-fp8da-aoti-faster"
+                : capabilities?.model_id || "Wan2.2 ZeroGPU"}
+            </span>
           </div>
 
-          {mode === "i2v" ? (
-            <div className="space-y-4">
-              <div className="flex cursor-not-allowed flex-col items-center justify-center rounded-xl border border-dashed border-zinc-800 bg-zinc-950/60 px-4 py-8 text-center opacity-75">
-                <Upload className="h-5 w-5 text-zinc-500" />
-                <p className="mt-2 text-xs text-zinc-300">
-                  Signed reference image upload &amp; Image-to-Video launch in Phase 7 (max 10 MB)
-                </p>
-                <div className="mt-2">
-                  <ComingSoonBadge label="Coming soon" />
-                </div>
+          {mode === "i2v" && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-300">
+                  Starting Frame Image (PNG, JPEG, WebP · max 10 MB)
+                </span>
+                {uploadFile && (
+                  <button
+                    type="button"
+                    onClick={() => handleFileSelected(null)}
+                    className="inline-flex items-center gap-1 text-[11px] text-rose-400 hover:text-rose-300"
+                  >
+                    <X className="h-3 w-3" />
+                    <span>Clear</span>
+                  </button>
+                )}
               </div>
-              <DisabledActionButton
-                label="Animate Image (Phase 7)"
-                icon={Sparkles}
-                variant="primary"
-                fullWidth
-              />
+
+              {uploadPreviewUrl && uploadFile ? (
+                <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950 p-2">
+                  <img
+                    src={uploadPreviewUrl}
+                    alt="Uploaded starting frame preview"
+                    className="mx-auto max-h-48 w-full rounded-lg object-contain"
+                  />
+                  <p className="mt-1.5 truncate text-center text-[11px] text-zinc-400">
+                    {uploadFile.name} · {formatBytes(uploadFile.size)} (480p aspect auto-matched)
+                  </p>
+                </div>
+              ) : (
+                <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-zinc-700 bg-zinc-950/60 px-4 py-6 text-center transition hover:border-indigo-500/60 hover:bg-zinc-900/60">
+                  <Upload className="h-5 w-5 text-indigo-400" />
+                  <span className="mt-2 text-xs font-medium text-zinc-200">
+                    Choose an image to animate
+                  </span>
+                  <span className="mt-1 text-[11px] text-zinc-500">
+                    Checked automatically by Cloudflare vision safety before charging credits
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={(e) => handleFileSelected(e.target.files?.[0] ?? null)}
+                    className="sr-only"
+                  />
+                </label>
+              )}
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-[11px] text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={confirmImageRights}
+                  onChange={(e) => setConfirmImageRights(e.target.checked)}
+                  className="mt-0.5 rounded border-zinc-700 bg-zinc-900 text-indigo-500"
+                />
+                <span>
+                  <strong className="inline-flex items-center gap-1 text-zinc-100">
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                    Rights &amp; Safety Confirmation:
+                  </strong>{" "}
+                  I confirm I have permission to use this image, and it will not create misleading,
+                  deceptive, or non-consensual content of real people.
+                </span>
+              </label>
             </div>
-          ) : (
-            <>
-              <div>
-                <div className="mb-1.5 flex items-center justify-between">
+          )}
+
+          <div>
+            <div className="mb-1.5 flex items-center justify-between">
                   <label htmlFor="video-prompt" className="text-xs font-medium text-zinc-300">
                     Prompt Input
                   </label>
@@ -453,29 +621,41 @@ export function VideoStudioPage() {
                 />
               </div>
 
-              {/* Duration, Quality, Aspect Ratio — ONLY Space-verified options */}
-              <div className="grid gap-3 sm:grid-cols-3">
-                <div>
-                  <label htmlFor="video-duration" className="mb-1.5 block text-xs font-medium text-zinc-300">
-                    Duration
-                  </label>
-                  <select
-                    id="video-duration"
-                    value={durationSeconds}
-                    onChange={(e) => {
-                      setDurationSeconds(Number(e.target.value));
-                      setIdempotencyKey(generateIdempotencyKey());
-                    }}
-                    className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
-                  >
-                    {(capabilities?.supported_durations ?? [4]).map((d) => (
-                      <option key={d} value={d}>
-                        {d} seconds
-                      </option>
-                    ))}
-                  </select>
+              {/* Duration Buttons (always visible) + Quality & Aspect Ratio */}
+              <div>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-xs font-medium text-zinc-300">Duration</span>
+                  {loadingCaps && !activeCaps && (
+                    <span className="text-[11px] text-indigo-300">Loading options...</span>
+                  )}
                 </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(activeCaps?.supported_durations ?? [4]).map((d) => {
+                    const selected = durationSeconds === d;
+                    const cost = d === 4 ? 10 : d === 6 ? 15 : 20;
+                    return (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => {
+                          setDurationSeconds(d);
+                          setIdempotencyKey(generateIdempotencyKey());
+                        }}
+                        className={`rounded-xl border px-3 py-2 text-center text-xs font-medium transition ${
+                          selected
+                            ? "border-indigo-500/70 bg-indigo-500/15 text-indigo-100 shadow-xs"
+                            : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+                        }`}
+                      >
+                        <span className="block font-semibold">{d} seconds</span>
+                        <span className="block text-[10px] text-zinc-400">{cost} credits</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
+              <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label htmlFor="video-quality" className="mb-1.5 block text-xs font-medium text-zinc-300">
                     Quality
@@ -489,7 +669,7 @@ export function VideoStudioPage() {
                     }}
                     className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
                   >
-                    {(capabilities?.supported_resolutions ?? ["480p"]).map((resOpt) => (
+                    {(activeCaps?.supported_resolutions ?? ["480p"]).map((resOpt) => (
                       <option key={resOpt} value={resOpt}>
                         {resOpt}
                       </option>
@@ -498,35 +678,79 @@ export function VideoStudioPage() {
                 </div>
 
                 <div>
-                  <label htmlFor="video-aspect" className="mb-1.5 block text-xs font-medium text-zinc-300">
-                    Aspect Ratio
-                  </label>
-                  <select
-                    id="video-aspect"
-                    value={aspectRatio}
-                    onChange={(e) => {
-                      setAspectRatio(e.target.value);
-                      setIdempotencyKey(generateIdempotencyKey());
-                    }}
-                    className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
-                  >
-                    {(capabilities?.supported_aspect_ratios ?? ["16:9", "9:16", "1:1"]).map((r) => (
-                      <option key={r} value={r}>
-                        {r}
-                      </option>
-                    ))}
-                  </select>
+                  {mode === "i2v" ? (
+                    <>
+                      <span className="mb-1.5 block text-xs font-medium text-zinc-300">
+                        Aspect Ratio
+                      </span>
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-xs text-zinc-400">
+                        Auto from image
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <label htmlFor="video-aspect" className="mb-1.5 block text-xs font-medium text-zinc-300">
+                        Aspect Ratio
+                      </label>
+                      <select
+                        id="video-aspect"
+                        value={aspectRatio}
+                        onChange={(e) => {
+                          setAspectRatio(e.target.value);
+                          setIdempotencyKey(generateIdempotencyKey());
+                        }}
+                        className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
+                      >
+                        {(capabilities?.supported_aspect_ratios ?? ["16:9", "9:16", "1:1"]).map((r) => (
+                          <option key={r} value={r}>
+                            {r}
+                          </option>
+                        ))}
+                      </select>
+                    </>
+                  )}
                 </div>
               </div>
 
               <p className="flex items-start gap-2 rounded-xl border border-zinc-800/80 bg-zinc-950/50 p-3 text-[11px] text-zinc-400">
                 <SlidersHorizontal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400" />
                 <span>
-                  Connected Space supports <strong>4s @ 480p</strong> in{" "}
-                  <strong>16:9, 9:16, 1:1</strong> (~
-                  {capabilities?.estimated_gpu_seconds ?? 40}s ZeroGPU per clip). 6s/8s and 720p are
-                  excluded because this Space caps clips at 5s / 480p. Target under 2 min; free
-                  queues can vary.
+                  {durationSeconds === 6 || durationSeconds === 8 ? (
+                    <>
+                      <strong>{durationSeconds}s @ 480p</strong> chains two real{" "}
+                      {durationSeconds / 2}s clips (Clip 1 → exact last frame → Clip 2 →{" "}
+                      <code className="font-mono">ffmpeg</code> join; ~
+                      {mode === "i2v" ? "120s" : "100s"} ZeroGPU; a subtle transition may appear at
+                      the {durationSeconds / 2}s mark).
+                    </>
+                  ) : (
+                    <>
+                      Connected Space supports <strong>4s @ 480p</strong>{" "}
+                      {mode === "i2v" ? (
+                        <>
+                          matching your uploaded image&apos;s aspect ratio (~
+                          {i2vCapabilities?.estimated_gpu_seconds ?? 60}s ZeroGPU reservation).
+                        </>
+                      ) : (
+                        <>
+                          in <strong>16:9, 9:16, 1:1</strong> (~
+                          {capabilities?.estimated_gpu_seconds ?? 40}s ZeroGPU per clip).
+                        </>
+                      )}{" "}
+                      {activeCaps && !activeCaps.supported_durations.includes(6) ? (
+                        <span className="text-amber-300">
+                          6s &amp; 8s chaining is waiting for <code className="font-mono">imageio-ffmpeg</code>{" "}
+                          (run <code className="font-mono">pip install -r requirements.txt</code> and restart
+                          backend).
+                        </span>
+                      ) : (
+                        <>
+                          6s and 8s use two-clip chaining; 720p is excluded because connected Spaces
+                          cap output at 480p.
+                        </>
+                      )}
+                    </>
+                  )}
                 </span>
               </p>
 
@@ -565,28 +789,45 @@ export function VideoStudioPage() {
                   <div>
                     <p className="text-xs font-medium text-zinc-200">Credit Cost Preview</p>
                     <p className="text-[11px] text-zinc-500">
-                      App daily video quota:{" "}
-                      {quote
-                        ? `${quote.daily_used} / ${quote.daily_limit}`
-                        : capabilities
-                          ? `${capabilities.daily_video_used} / ${capabilities.daily_video_limit}`
+                      Daily videos:{" "}
+                      {activeQuote
+                        ? `${activeQuote.daily_used} / ${activeQuote.daily_limit}`
+                        : activeCaps
+                          ? `${activeCaps.daily_video_used} / ${activeCaps.daily_video_limit}`
+                          : "—"}
+                      {" · "}ZeroGPU:{" "}
+                      {activeQuote?.hf_gpu_seconds_limit != null
+                        ? `${activeQuote.hf_gpu_seconds_used ?? 0}s / ${activeQuote.hf_gpu_seconds_limit}s`
+                        : i2vCapabilities
+                          ? `${i2vCapabilities.hf_gpu_seconds_used}s / ${i2vCapabilities.hf_gpu_seconds_limit}s`
                           : "—"}
                     </p>
                   </div>
                   <div className="text-right">
                     <span className="font-mono text-sm font-semibold text-zinc-100">
-                      {quote ? `${quote.credit_cost} credits` : "10 credits"}
+                      {`${activeQuote?.credit_cost ?? fallbackCost} credits`}
                     </span>
-                    {quote && (
-                      <p className="text-[11px] text-zinc-500">
-                        After: <span className="font-mono">{quote.balance_after}</span>
-                      </p>
-                    )}
+                    <p className="text-[11px] text-zinc-500">
+                      {activeQuote ? (
+                        <>
+                          After: <span className="font-mono">{activeQuote.balance_after}</span>
+                        </>
+                      ) : videoWallet ? (
+                        <>
+                          Est. after:{" "}
+                          <span className="font-mono">
+                            {Math.max(0, videoWallet.balance - fallbackCost)}
+                          </span>
+                        </>
+                      ) : (
+                        "Syncing quote..."
+                      )}
+                    </p>
                   </div>
                 </div>
-                {quote?.reason && (
+                {activeQuote?.reason && (
                   <p className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-300">
-                    {quote.reason}
+                    {activeQuote.reason}
                   </p>
                 )}
               </div>
@@ -604,14 +845,16 @@ export function VideoStudioPage() {
                 )}
                 <span>
                   {submitting
-                    ? "Reserving credits..."
+                    ? mode === "i2v"
+                      ? "Safety check & reserving..."
+                      : "Reserving credits..."
                     : isJobInFlight
                       ? activeJob?.status_label || "Processing..."
-                      : "Generate Video"}
+                      : mode === "i2v"
+                        ? `Animate Image (${activeQuote?.credit_cost ?? fallbackCost} credits)`
+                        : `Generate Video (${activeQuote?.credit_cost ?? fallbackCost} credits)`}
                 </span>
               </button>
-            </>
-          )}
         </SurfaceCard>
 
         {/* Real Progress Status + Video Preview Column */}
@@ -770,9 +1013,19 @@ export function VideoStudioPage() {
             ) : (
               <EmptyStateCard
                 icon={Film}
-                badge={activeJob ? activeJob.status_label : "Ready for Text-to-Video"}
+                badge={
+                  activeJob
+                    ? activeJob.status_label
+                    : mode === "i2v"
+                      ? "Ready for Image-to-Video"
+                      : "Ready for Text-to-Video"
+                }
                 title="No video generated yet"
-                description="Submit a prompt to generate a 4-second 480p MP4 clip saved automatically to private Supabase Storage."
+                description={
+                  mode === "i2v"
+                    ? "Upload a starting image and motion prompt to generate a 4s, 6s, or 8s 480p MP4 saved automatically to private Supabase Storage."
+                    : "Submit a prompt to generate a 4s, 6s, or 8s 480p MP4 clip saved automatically to private Supabase Storage."
+                }
               />
             )}
           </SurfaceCard>

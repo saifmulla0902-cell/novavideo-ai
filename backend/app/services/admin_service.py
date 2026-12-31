@@ -41,6 +41,8 @@ from app.services.credit_service import (
     _get_daily_limit,
     get_cf_neuron_limit,
     get_cf_neuron_usage,
+    get_hf_gpu_seconds_limit,
+    get_hf_gpu_seconds_usage,
     refund_failed_job,
 )
 from app.services.generation_service import (
@@ -117,6 +119,8 @@ def get_admin_overview(
     daily_video_limit = _get_daily_limit(db, "video")
     daily_cf_neurons_used, _ = get_cf_neuron_usage(db, now=now)
     daily_cf_neuron_limit = get_cf_neuron_limit(db)
+    daily_hf_gpu_seconds_used, _ = get_hf_gpu_seconds_usage(db, now=now)
+    daily_hf_gpu_seconds_limit = get_hf_gpu_seconds_limit(db)
     per_user_cap = get_per_user_storage_cap_bytes(db)
 
     img_completed, img_failed, img_avg_ms = _summarize_job_types(db, IMAGE_JOB_TYPES)
@@ -200,6 +204,8 @@ def get_admin_overview(
         daily_video_limit=daily_video_limit,
         daily_cf_neurons_used=daily_cf_neurons_used,
         daily_cf_neuron_limit=daily_cf_neuron_limit,
+        daily_hf_gpu_seconds_used=daily_hf_gpu_seconds_used,
+        daily_hf_gpu_seconds_limit=daily_hf_gpu_seconds_limit,
         video_worker_busy=video_worker_busy,
         providers=providers,
     )
@@ -419,11 +425,14 @@ def get_admin_settings(db: Session) -> AdminSettingsResponse:
         )
     )
     cf_neurons_used, _ = get_cf_neuron_usage(db)
+    hf_gpu_seconds_used, _ = get_hf_gpu_seconds_usage(db)
     limits = AdminSystemLimitsOut(
         daily_image_generation_limit=_get_daily_limit(db, "image"),
         daily_video_generation_limit=_get_daily_limit(db, "video"),
         daily_cf_neuron_limit=get_cf_neuron_limit(db),
         daily_cf_neurons_used=cf_neurons_used,
+        daily_hf_gpu_seconds_limit=get_hf_gpu_seconds_limit(db),
+        daily_hf_gpu_seconds_used=hf_gpu_seconds_used,
         per_user_storage_cap_bytes=get_per_user_storage_cap_bytes(db),
     )
     return AdminSettingsResponse(
@@ -537,6 +546,19 @@ def update_admin_limits(
             setting_key="daily_cf_neuron_limit",
             value_json={"limit": payload.daily_cf_neuron_limit},
             description="App-wide daily Cloudflare Workers AI neuron cap (free tier 10,000/day)",
+            now=now,
+        )
+        changed = True
+
+    if (
+        "daily_hf_gpu_seconds_limit" in payload.model_fields_set
+        and payload.daily_hf_gpu_seconds_limit is not None
+    ):
+        _upsert_system_setting(
+            db,
+            setting_key="daily_hf_gpu_seconds_limit",
+            value_json={"limit": payload.daily_hf_gpu_seconds_limit},
+            description="App-wide daily Hugging Face ZeroGPU GPU seconds cap",
             now=now,
         )
         changed = True

@@ -38,6 +38,8 @@ class AdminOverviewResponse(BaseModel):
     daily_video_limit: int
     daily_cf_neurons_used: int = 0
     daily_cf_neuron_limit: int = 9500
+    daily_hf_gpu_seconds_used: int = 0
+    daily_hf_gpu_seconds_limit: int = 300
     video_worker_busy: bool
     providers: list[AdminProviderStatusOut]
 
@@ -127,6 +129,8 @@ class AdminSystemLimitsOut(BaseModel):
     daily_video_generation_limit: int
     daily_cf_neuron_limit: int = 9500
     daily_cf_neurons_used: int = 0
+    daily_hf_gpu_seconds_limit: int = 300
+    daily_hf_gpu_seconds_used: int = 0
     per_user_storage_cap_bytes: int
 
 
@@ -144,6 +148,7 @@ class AdminLimitsUpdateRequest(BaseModel):
     daily_image_generation_limit: int | None = Field(default=None, ge=0, le=10000)
     daily_video_generation_limit: int | None = Field(default=None, ge=0, le=1000)
     daily_cf_neuron_limit: int | None = Field(default=None, ge=0, le=10000)
+    daily_hf_gpu_seconds_limit: int | None = Field(default=None, ge=0, le=3600)
     per_user_storage_cap_bytes: int | None = Field(
         default=None,
         ge=1_048_576,

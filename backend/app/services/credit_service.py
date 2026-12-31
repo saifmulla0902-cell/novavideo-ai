@@ -108,6 +108,7 @@ DEFAULT_SYSTEM_LIMITS: dict[str, int] = {
     "daily_image_generation_limit": 100,
     "daily_video_generation_limit": 5,
     "daily_cf_neuron_limit": 9500,
+    "daily_hf_gpu_seconds_limit": 300,
 }
 
 # Verified Cloudflare Workers AI free-tier neuron rates (shared 10,000 neurons/day @ 00:00 UTC)
@@ -119,6 +120,15 @@ CF_NEURON_COSTS: dict[str, int] = {
     "text_to_image_standard": 58,
     "text_to_image_high_quality": 96,
     "image_to_image_edit": 126,
+}
+
+# Verified Hugging Face ZeroGPU Wan 2.2 estimates (actual elapsed GPU seconds recorded per run)
+DEFAULT_DAILY_HF_GPU_SECONDS_LIMIT = 300
+HF_GPU_SECONDS_ESTIMATE: dict[str, int] = {
+    "text_to_video": 40,
+    "image_to_video": 60,
+    "text_to_video_chained": 100,
+    "image_to_video_chained": 120,
 }
 
 # Used only on SQLite (which lacks row-level SELECT FOR UPDATE across connections in tests)
@@ -220,28 +230,33 @@ def _utc_day_key(now: datetime) -> str:
     return _to_utc(now).strftime("%Y-%m-%d")
 
 
-def get_cf_neuron_limit(db: Session, lock: bool = False) -> int:
-    stmt = select(SystemSetting).where(
-        SystemSetting.setting_key == "daily_cf_neuron_limit"
-    )
+def _get_numeric_system_limit(
+    db: Session,
+    *,
+    setting_key: str,
+    default_limit: int,
+    lock: bool = False,
+) -> int:
+    stmt = select(SystemSetting).where(SystemSetting.setting_key == setting_key)
     if lock:
         stmt = stmt.with_for_update()
     row = db.scalar(stmt)
     if row is None or not isinstance(row.value_json, dict) or "limit" not in row.value_json:
-        return DEFAULT_DAILY_CF_NEURON_LIMIT
+        return default_limit
     return max(0, int(row.value_json["limit"]))
 
 
-def get_cf_neuron_usage(
+def _get_daily_counter_usage(
     db: Session,
+    *,
+    setting_key: str,
+    value_field: str,
     now: datetime | None = None,
     lock: bool = False,
 ) -> tuple[int, dict[str, int]]:
     current_time = _to_utc(now) if now else datetime.now(timezone.utc)
     today_key = _utc_day_key(current_time)
-    stmt = select(SystemSetting).where(
-        SystemSetting.setting_key == "daily_cf_neurons_usage"
-    )
+    stmt = select(SystemSetting).where(SystemSetting.setting_key == setting_key)
     if lock:
         stmt = stmt.with_for_update()
     row = db.scalar(stmt)
@@ -249,7 +264,7 @@ def get_cf_neuron_usage(
         return 0, {}
     if row.value_json.get("date") != today_key:
         return 0, {}
-    used = max(0, int(row.value_json.get("neurons_used", 0)))
+    used = max(0, int(row.value_json.get(value_field, 0)))
     raw_breakdown = row.value_json.get("breakdown")
     breakdown = (
         {str(k): int(v) for k, v in raw_breakdown.items()}
@@ -259,33 +274,38 @@ def get_cf_neuron_usage(
     return used, breakdown
 
 
-def _add_cf_neurons_in_tx(
+def _add_daily_counter_in_tx(
     db: Session,
     *,
+    setting_key: str,
+    value_field: str,
+    description: str,
     category: str,
-    neurons: int,
+    amount: int,
     now: datetime,
 ) -> int:
-    if neurons <= 0:
-        used, _ = get_cf_neuron_usage(db, now=now)
+    if amount <= 0:
+        used, _ = _get_daily_counter_usage(
+            db, setting_key=setting_key, value_field=value_field, now=now
+        )
         return used
     today_key = _utc_day_key(now)
     row = db.scalar(
         select(SystemSetting)
-        .where(SystemSetting.setting_key == "daily_cf_neurons_usage")
+        .where(SystemSetting.setting_key == setting_key)
         .with_for_update()
     )
     if row is None:
-        new_used = int(neurons)
+        new_used = int(amount)
         db.add(
             SystemSetting(
-                setting_key="daily_cf_neurons_usage",
+                setting_key=setting_key,
                 value_json={
                     "date": today_key,
-                    "neurons_used": new_used,
-                    "breakdown": {category: int(neurons)},
+                    value_field: new_used,
+                    "breakdown": {category: int(amount)},
                 },
-                description="Daily Cloudflare Workers AI neuron counter (including safety & translation)",
+                description=description,
                 created_at=now,
                 updated_at=now,
             )
@@ -297,19 +317,42 @@ def _add_cf_neurons_in_tx(
         current_used = 0
         breakdown: dict[str, int] = {}
     else:
-        current_used = max(0, int(payload.get("neurons_used", 0)))
+        current_used = max(0, int(payload.get(value_field, 0)))
         raw_bd = payload.get("breakdown")
         breakdown = {str(k): int(v) for k, v in raw_bd.items()} if isinstance(raw_bd, dict) else {}
 
-    new_used = current_used + int(neurons)
-    breakdown[category] = int(breakdown.get(category, 0)) + int(neurons)
+    new_used = current_used + int(amount)
+    breakdown[category] = int(breakdown.get(category, 0)) + int(amount)
     row.value_json = {
         "date": today_key,
-        "neurons_used": new_used,
+        value_field: new_used,
         "breakdown": breakdown,
     }
     row.updated_at = now
     return new_used
+
+
+def get_cf_neuron_limit(db: Session, lock: bool = False) -> int:
+    return _get_numeric_system_limit(
+        db,
+        setting_key="daily_cf_neuron_limit",
+        default_limit=DEFAULT_DAILY_CF_NEURON_LIMIT,
+        lock=lock,
+    )
+
+
+def get_cf_neuron_usage(
+    db: Session,
+    now: datetime | None = None,
+    lock: bool = False,
+) -> tuple[int, dict[str, int]]:
+    return _get_daily_counter_usage(
+        db,
+        setting_key="daily_cf_neurons_usage",
+        value_field="neurons_used",
+        now=now,
+        lock=lock,
+    )
 
 
 def record_cf_neuron_usage(
@@ -322,8 +365,14 @@ def record_cf_neuron_usage(
     """Persistently count Cloudflare neurons spent (even when safety blocks a request)."""
     current_time = _to_utc(now) if now else datetime.now(timezone.utc)
     with _dialect_write_guard(db):
-        updated = _add_cf_neurons_in_tx(
-            db, category=category, neurons=neurons, now=current_time
+        updated = _add_daily_counter_in_tx(
+            db,
+            setting_key="daily_cf_neurons_usage",
+            value_field="neurons_used",
+            description="Daily Cloudflare Workers AI neuron counter (including safety & translation)",
+            category=category,
+            amount=neurons,
+            now=current_time,
         )
         db.commit()
         return updated
@@ -345,6 +394,90 @@ def check_cf_neuron_quota(
             detail=QUOTA_EXCEEDED_MESSAGE,
         )
     return used, limit
+
+
+def get_hf_gpu_seconds_limit(db: Session, lock: bool = False) -> int:
+    return _get_numeric_system_limit(
+        db,
+        setting_key="daily_hf_gpu_seconds_limit",
+        default_limit=DEFAULT_DAILY_HF_GPU_SECONDS_LIMIT,
+        lock=lock,
+    )
+
+
+def get_hf_gpu_seconds_usage(
+    db: Session,
+    now: datetime | None = None,
+    lock: bool = False,
+) -> tuple[int, dict[str, int]]:
+    return _get_daily_counter_usage(
+        db,
+        setting_key="daily_hf_gpu_seconds_usage",
+        value_field="gpu_seconds_used",
+        now=now,
+        lock=lock,
+    )
+
+
+def record_hf_gpu_seconds_usage(
+    db: Session,
+    *,
+    category: str,
+    gpu_seconds: int,
+    now: datetime | None = None,
+) -> int:
+    """Persistently record actual Hugging Face ZeroGPU seconds consumed today (UTC)."""
+    current_time = _to_utc(now) if now else datetime.now(timezone.utc)
+    with _dialect_write_guard(db):
+        updated = _add_daily_counter_in_tx(
+            db,
+            setting_key="daily_hf_gpu_seconds_usage",
+            value_field="gpu_seconds_used",
+            description="Daily Hugging Face ZeroGPU actual seconds counter",
+            category=category,
+            amount=gpu_seconds,
+            now=current_time,
+        )
+        db.commit()
+        return updated
+
+
+def _count_in_flight_hf_gpu_seconds(db: Session, now: datetime) -> int:
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    in_flight = list(
+        db.scalars(
+            select(GenerationJob).where(
+                GenerationJob.job_type.in_(VIDEO_JOB_TYPES),
+                GenerationJob.status.in_(
+                    ("preparing_prompt", "waiting_in_queue", "generating", "saving")
+                ),
+                GenerationJob.created_at >= day_start,
+            )
+        )
+    )
+    total = 0
+    for j in in_flight:
+        est = (
+            int(j.settings_json.get("estimated_gpu_seconds"))
+            if isinstance(j.settings_json, dict)
+            and j.settings_json.get("estimated_gpu_seconds") is not None
+            else HF_GPU_SECONDS_ESTIMATE.get(j.job_type, 40)
+        )
+        total += max(0, est)
+    return total
+
+
+def _hf_gpu_seconds_for_quote(
+    req: QuoteRequest,
+    *,
+    job_type_override: str | None = None,
+) -> tuple[str, int]:
+    if req.media_type != "video":
+        return "none", 0
+    resolved_type = job_type_override or req.job_type or "text_to_video"
+    if req.duration_seconds in (6, 8):
+        return resolved_type, HF_GPU_SECONDS_ESTIMATE.get(f"{resolved_type}_chained", 100)
+    return resolved_type, HF_GPU_SECONDS_ESTIMATE.get(resolved_type, 40)
 
 
 def _cf_neurons_for_quote(req: QuoteRequest) -> tuple[str, int]:
@@ -456,6 +589,8 @@ def get_credit_balances(
     video_used = _count_daily_generations(db, "video", current_time)
     cf_used, _ = get_cf_neuron_usage(db, now=current_time)
     cf_limit = get_cf_neuron_limit(db)
+    hf_used, _ = get_hf_gpu_seconds_usage(db, now=current_time)
+    hf_limit = get_hf_gpu_seconds_limit(db)
 
     return CreditsBalanceResponse(
         video=WalletOut.model_validate(wallets["video"]),
@@ -467,6 +602,8 @@ def get_credit_balances(
             video_limit=video_limit,
             cf_neurons_used=cf_used,
             cf_neurons_limit=cf_limit,
+            hf_gpu_seconds_used=hf_used,
+            hf_gpu_seconds_limit=hf_limit,
         ),
     )
 
@@ -552,10 +689,21 @@ def quote_generation(
     cf_used = balances.app_daily_usage.cf_neurons_used
     cf_limit = balances.app_daily_usage.cf_neurons_limit
     _, needed_neurons = _cf_neurons_for_quote(req)
+    hf_used = balances.app_daily_usage.hf_gpu_seconds_used
+    hf_limit = balances.app_daily_usage.hf_gpu_seconds_limit
+    _, needed_gpu_seconds = _hf_gpu_seconds_for_quote(req)
+    in_flight_gpu = (
+        _count_in_flight_hf_gpu_seconds(db, current_time)
+        if req.media_type == "video"
+        else 0
+    )
 
     can_afford = wallet.balance >= pricing.credit_cost
     neuron_quota_ok = (req.media_type != "image") or (cf_used + needed_neurons <= cf_limit)
-    quota_available = (daily_used < daily_limit) and neuron_quota_ok
+    gpu_quota_ok = (req.media_type != "video") or (
+        hf_used + in_flight_gpu + needed_gpu_seconds <= hf_limit
+    )
+    quota_available = (daily_used < daily_limit) and neuron_quota_ok and gpu_quota_ok
 
     reason: str | None = None
     if not quota_available:
@@ -576,13 +724,15 @@ def quote_generation(
         daily_limit=daily_limit,
         cf_neurons_used=cf_used,
         cf_neurons_limit=cf_limit,
+        hf_gpu_seconds_used=hf_used,
+        hf_gpu_seconds_limit=hf_limit,
     )
 
 
 def _job_type_for_quote(req: QuoteRequest) -> str:
     if req.media_type == "image":
         return "image_to_image" if req.quality == "standard_editing" else "text_to_image"
-    return "text_to_video"
+    return req.job_type or "text_to_video"
 
 
 def reserve_generation_credits(
@@ -649,6 +799,17 @@ def reserve_generation_credits(
                     detail=QUOTA_EXCEEDED_MESSAGE,
                 )
 
+        _, gen_gpu_seconds = _hf_gpu_seconds_for_quote(quote_req, job_type_override=job_type)
+        if wallet_type == "video" and gen_gpu_seconds > 0:
+            hf_limit = get_hf_gpu_seconds_limit(db, lock=True)
+            hf_used, _ = get_hf_gpu_seconds_usage(db, now=current_time, lock=True)
+            in_flight_gpu = _count_in_flight_hf_gpu_seconds(db, current_time)
+            if hf_used + in_flight_gpu + gen_gpu_seconds > hf_limit:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=QUOTA_EXCEEDED_MESSAGE,
+                )
+
         # Lock user's specific wallet row
         wallet = db.scalar(
             select(CreditWallet)
@@ -703,7 +864,12 @@ def reserve_generation_credits(
                 original_prompt=original_prompt,
                 settings_json={
                     "pricing_key": pricing_key,
-                    **quote_req.model_dump(exclude_none=True),
+                    **quote_req.model_dump(exclude_none=True, exclude={"job_type"}),
+                    **(
+                        {"estimated_gpu_seconds": gen_gpu_seconds}
+                        if wallet_type == "video" and gen_gpu_seconds > 0
+                        else {}
+                    ),
                 },
                 credit_cost=pricing.credit_cost,
                 refunded=False,
@@ -729,10 +895,13 @@ def reserve_generation_credits(
                 )
             )
             if wallet_type == "image" and gen_neurons > 0:
-                _add_cf_neurons_in_tx(
+                _add_daily_counter_in_tx(
                     db,
+                    setting_key="daily_cf_neurons_usage",
+                    value_field="neurons_used",
+                    description="Daily Cloudflare Workers AI neuron counter (including safety & translation)",
                     category=neuron_category,
-                    neurons=gen_neurons,
+                    amount=gen_neurons,
                     now=current_time,
                 )
             db.commit()

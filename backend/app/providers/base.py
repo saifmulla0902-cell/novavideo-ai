@@ -126,6 +126,7 @@ class VideoGenerationOutput:
     aspect_ratio: str
     provider_name: str
     model_name: str
+    gpu_seconds_used: int | None = None
 
 
 class ImageProvider(ABC):
@@ -175,16 +176,13 @@ class ImageProvider(ABC):
         raise ProviderNotConfiguredError("Image editing provider is not configured yet.")
 
 
-def prepare_uploaded_image_for_edit(
+def _prepare_uploaded_image(
     raw_bytes: bytes,
     *,
     max_bytes: int = MAX_UPLOAD_IMAGE_BYTES,
-    max_edge: int = FLUX2_KLEIN_MAX_INPUT_EDGE,
+    max_edge: int | None = None,
 ) -> tuple[bytes, str, int, int]:
-    """
-    Strictly validate uploaded image type, byte size, pixel integrity, strip EXIF metadata,
-    and normalize resolution below Cloudflare FLUX.2 klein's 512x512 input constraint.
-    """
+    """Validate uploaded PNG/JPEG/WebP image, strip EXIF, and optionally downscale."""
     if not raw_bytes:
         raise ProviderExecutionError("Uploaded image file is empty.")
     if len(raw_bytes) > max_bytes:
@@ -210,7 +208,7 @@ def prepare_uploaded_image_for_edit(
             if normalized.mode not in ("RGB", "RGBA"):
                 normalized = normalized.convert("RGBA" if "A" in normalized.getbands() else "RGB")
 
-            if normalized.width >= 512 or normalized.height >= 512:
+            if max_edge is not None and (normalized.width > max_edge or normalized.height > max_edge):
                 normalized.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
 
             out_buf = BytesIO()
@@ -222,6 +220,32 @@ def prepare_uploaded_image_for_edit(
         raise ProviderExecutionError(
             "Uploaded file is not a valid PNG, JPEG, or WebP image."
         ) from exc
+
+
+def prepare_uploaded_image_for_edit(
+    raw_bytes: bytes,
+    *,
+    max_bytes: int = MAX_UPLOAD_IMAGE_BYTES,
+    max_edge: int = FLUX2_KLEIN_MAX_INPUT_EDGE,
+) -> tuple[bytes, str, int, int]:
+    """
+    Strictly validate uploaded image type, byte size, pixel integrity, strip EXIF metadata,
+    and normalize resolution below Cloudflare FLUX.2 klein's 512x512 input constraint.
+    """
+    return _prepare_uploaded_image(raw_bytes, max_bytes=max_bytes, max_edge=max_edge)
+
+
+def prepare_uploaded_image_for_video(
+    raw_bytes: bytes,
+    *,
+    max_bytes: int = MAX_UPLOAD_IMAGE_BYTES,
+    max_edge: int = 1280,
+) -> tuple[bytes, str, int, int]:
+    """
+    Strictly validate uploaded reference image for Image-to-Video, strip EXIF metadata,
+    and normalize very large camera images cleanly while preserving aspect ratio.
+    """
+    return _prepare_uploaded_image(raw_bytes, max_bytes=max_bytes, max_edge=max_edge)
 
 
 class VideoProvider(ABC):
@@ -248,6 +272,31 @@ class VideoProvider(ABC):
         *,
         on_status: Callable[[str], None] | None = None,
     ) -> VideoGenerationOutput: ...
+
+    def supports_clip_chaining(self) -> bool:
+        """Whether this provider natively allows 3s/4s sub-clips for 6s/8s ffmpeg chaining."""
+        return False
+
+    def i2v_capabilities(self) -> VideoCapabilities:
+        return VideoCapabilities(
+            provider_name=self.provider_name,
+            model_id="not-configured",
+            supported_durations=(4,),
+            supported_resolutions=("480p",),
+            supported_aspect_ratios=("16:9", "9:16", "1:1"),
+            supports_image_to_video=False,
+            supports_negative_prompt=True,
+            max_prompt_length=1500,
+            estimated_gpu_seconds=60,
+        )
+
+    def generate_image_to_video(
+        self,
+        request: VideoGenerationInput,
+        *,
+        on_status: Callable[[str], None] | None = None,
+    ) -> VideoGenerationOutput:
+        raise ProviderNotConfiguredError("Image-to-Video provider is not configured yet.")
 
 
 def inspect_image_bytes(data: bytes) -> tuple[str, str, int, int]:

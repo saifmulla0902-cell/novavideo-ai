@@ -63,6 +63,8 @@ export interface AppDailyUsageOut {
   video_limit: number;
   cf_neurons_used?: number;
   cf_neurons_limit?: number;
+  hf_gpu_seconds_used?: number;
+  hf_gpu_seconds_limit?: number;
 }
 
 export interface CreditsBalanceResponse {
@@ -108,6 +110,7 @@ export interface QuoteRequest {
   quality?: "standard" | "high_quality" | "standard_editing";
   duration_seconds?: 4 | 6 | 8;
   resolution?: "480p" | "720p";
+  job_type?: "text_to_video" | "image_to_video";
 }
 
 export interface QuoteResponse {
@@ -123,6 +126,8 @@ export interface QuoteResponse {
   daily_limit: number;
   cf_neurons_used?: number;
   cf_neurons_limit?: number;
+  hf_gpu_seconds_used?: number;
+  hf_gpu_seconds_limit?: number;
 }
 
 export const API_BASE_URL =
@@ -604,6 +609,32 @@ export interface VideoCapabilitiesResponse {
   estimated_gpu_seconds: number;
   daily_video_used: number;
   daily_video_limit: number;
+  hf_gpu_seconds_used?: number;
+  hf_gpu_seconds_limit?: number;
+  storage_used_bytes: number;
+  storage_cap_bytes: number;
+}
+
+export interface VideoI2VCapabilitiesResponse {
+  provider_name: string;
+  model_id: string;
+  vision_safety_model: string;
+  is_configured: boolean;
+  provider_message: string;
+  supported_durations: number[];
+  supported_resolutions: string[];
+  supported_input_mime_types: string[];
+  max_input_bytes: number;
+  supports_negative_prompt: boolean;
+  max_prompt_length: number;
+  estimated_gpu_seconds: number;
+  credit_cost: number;
+  daily_video_used: number;
+  daily_video_limit: number;
+  hf_gpu_seconds_used: number;
+  hf_gpu_seconds_limit: number;
+  cf_neurons_used: number;
+  cf_neurons_limit: number;
   storage_used_bytes: number;
   storage_cap_bytes: number;
 }
@@ -621,6 +652,21 @@ export async function fetchVideoCapabilities(
     throw new Error(await parseErrorMessage(res));
   }
   return (await res.json()) as VideoCapabilitiesResponse;
+}
+
+export async function fetchVideoI2VCapabilities(
+  accessToken: string,
+): Promise<VideoI2VCapabilitiesResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/generations/video-i2v/capabilities`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as VideoI2VCapabilitiesResponse;
 }
 
 export async function createVideoGeneration(
@@ -643,6 +689,46 @@ export async function createVideoGeneration(
       "Idempotency-Key": idempotencyKey,
     },
     body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as GenerationCreateResponse;
+}
+
+export async function createVideoI2VGeneration(
+  accessToken: string,
+  payload: {
+    imageFile: File;
+    prompt: string;
+    negative_prompt?: string | null;
+    duration_seconds: number;
+    resolution: string;
+    confirm_image_rights: boolean;
+    project_id?: string | null;
+  },
+  idempotencyKey: string,
+): Promise<GenerationCreateResponse> {
+  const form = new FormData();
+  form.append("image", payload.imageFile);
+  form.append("prompt", payload.prompt);
+  if (payload.negative_prompt) {
+    form.append("negative_prompt", payload.negative_prompt);
+  }
+  form.append("duration_seconds", String(payload.duration_seconds));
+  form.append("resolution", payload.resolution);
+  form.append("confirm_image_rights", payload.confirm_image_rights ? "true" : "false");
+  if (payload.project_id) {
+    form.append("project_id", payload.project_id);
+  }
+
+  const res = await fetch(`${API_BASE_URL}/api/v1/generations/video-i2v`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: form,
   });
   if (!res.ok) {
     throw new Error(await parseErrorMessage(res));

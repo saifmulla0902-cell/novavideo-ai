@@ -62,6 +62,7 @@ export function AdminPanelPage() {
   const [dailyImageLimitInput, setDailyImageLimitInput] = useState("100");
   const [dailyVideoLimitInput, setDailyVideoLimitInput] = useState("5");
   const [dailyCfNeuronLimitInput, setDailyCfNeuronLimitInput] = useState("9500");
+  const [dailyHfGpuSecondsLimitInput, setDailyHfGpuSecondsLimitInput] = useState("300");
   const [storageCapMbInput, setStorageCapMbInput] = useState("50");
 
   // Credit adjustment modal state
@@ -83,6 +84,7 @@ export function AdminPanelPage() {
     setDailyImageLimitInput(String(data.limits.daily_image_generation_limit));
     setDailyVideoLimitInput(String(data.limits.daily_video_generation_limit));
     setDailyCfNeuronLimitInput(String(data.limits.daily_cf_neuron_limit ?? 9500));
+    setDailyHfGpuSecondsLimitInput(String(data.limits.daily_hf_gpu_seconds_limit ?? 300));
     setStorageCapMbInput(
       String(Math.max(1, Math.round(data.limits.per_user_storage_cap_bytes / (1024 * 1024)))),
     );
@@ -213,6 +215,7 @@ export function AdminPanelPage() {
     const imgLimit = Number(dailyImageLimitInput);
     const vidLimit = Number(dailyVideoLimitInput);
     const cfNeuronLimit = Number(dailyCfNeuronLimitInput);
+    const hfGpuSecondsLimit = Number(dailyHfGpuSecondsLimitInput);
     const capMb = Number(storageCapMbInput);
 
     if (!Number.isInteger(imgLimit) || imgLimit < 0) {
@@ -225,6 +228,10 @@ export function AdminPanelPage() {
     }
     if (!Number.isInteger(cfNeuronLimit) || cfNeuronLimit < 0 || cfNeuronLimit > 10000) {
       setErrorMsg("Daily Cloudflare neuron limit must be an integer between 0 and 10,000.");
+      return;
+    }
+    if (!Number.isInteger(hfGpuSecondsLimit) || hfGpuSecondsLimit < 0 || hfGpuSecondsLimit > 3600) {
+      setErrorMsg("Daily ZeroGPU seconds limit must be an integer between 0 and 3600.");
       return;
     }
     if (Number.isNaN(capMb) || capMb < 1 || capMb > 1024) {
@@ -240,6 +247,7 @@ export function AdminPanelPage() {
         daily_image_generation_limit: imgLimit,
         daily_video_generation_limit: vidLimit,
         daily_cf_neuron_limit: cfNeuronLimit,
+        daily_hf_gpu_seconds_limit: hfGpuSecondsLimit,
         per_user_storage_cap_bytes: Math.round(capMb * 1024 * 1024),
       });
       syncSettingsDrafts(updated);
@@ -407,7 +415,7 @@ export function AdminPanelPage() {
               </p>
               <p className="mt-1 text-[11px] text-zinc-500">
                 {overview
-                  ? `Img: ${overview.daily_image_used}/${overview.daily_image_limit} · Vid: ${overview.daily_video_used}/${overview.daily_video_limit} · CF: ${overview.daily_cf_neurons_used ?? 0}/${overview.daily_cf_neuron_limit ?? 9500} neurons`
+                  ? `Img: ${overview.daily_image_used}/${overview.daily_image_limit} · Vid: ${overview.daily_video_used}/${overview.daily_video_limit} · CF: ${overview.daily_cf_neurons_used ?? 0}/${overview.daily_cf_neuron_limit ?? 9500} neurons · GPU: ${overview.daily_hf_gpu_seconds_used ?? 0}/${overview.daily_hf_gpu_seconds_limit ?? 300}s`
                   : "App-wide daily quotas"}
               </p>
             </SurfaceCard>
@@ -822,6 +830,28 @@ export function AdminPanelPage() {
                 <p className="mt-1 text-[11px] text-zinc-500">
                   Today used: {settingsData?.limits.daily_cf_neurons_used ?? 0} /{" "}
                   {settingsData?.limits.daily_cf_neuron_limit ?? 9500} neurons (10,000 free/day)
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="limit-hf-gpu-seconds"
+                  className="mb-1 block text-xs font-medium text-zinc-300"
+                >
+                  Daily ZeroGPU Seconds Limit (App-Wide)
+                </label>
+                <input
+                  id="limit-hf-gpu-seconds"
+                  type="number"
+                  min={0}
+                  max={3600}
+                  value={dailyHfGpuSecondsLimitInput}
+                  onChange={(e) => setDailyHfGpuSecondsLimitInput(e.target.value)}
+                  className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2 font-mono text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
+                />
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  Today used: {settingsData?.limits.daily_hf_gpu_seconds_used ?? 0}s /{" "}
+                  {settingsData?.limits.daily_hf_gpu_seconds_limit ?? 300}s (5 min ZeroGPU free/day)
                 </p>
               </div>
 

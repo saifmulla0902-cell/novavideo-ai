@@ -27,6 +27,7 @@ from app.schemas.generations import (
     ImageGenerationRequest,
     VideoCapabilitiesResponse,
     VideoGenerationRequest,
+    VideoI2VCapabilitiesResponse,
 )
 from app.services.credit_service import quote_generation
 from app.services.generation_service import (
@@ -39,14 +40,18 @@ from app.services.generation_service import (
     get_session_factory,
     get_storage_service,
     get_video_capabilities,
+    get_video_i2v_capabilities,
+    get_video_i2v_provider,
     get_video_provider,
     list_generation_jobs,
     process_image_edit_generation_job,
     process_image_generation_job,
     process_video_generation_job,
+    process_video_i2v_generation_job,
     submit_image_edit_generation,
     submit_image_generation,
     submit_video_generation,
+    submit_video_i2v_generation,
 )
 from app.services.storage_service import StorageService
 
@@ -88,9 +93,23 @@ def video_capabilities(
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
     video_provider: VideoProvider = Depends(get_video_provider),
+    video_i2v_provider: VideoProvider = Depends(get_video_i2v_provider),
 ) -> VideoCapabilitiesResponse:
-    """Expose verified durations, resolutions, aspect ratios, and quota state for connected video Space."""
-    return get_video_capabilities(db, current_user.user_id, video_provider)
+    """Expose verified durations, resolutions, aspect ratios, and quota state for connected video Spaces."""
+    return get_video_capabilities(db, current_user.user_id, video_provider, video_i2v_provider)
+
+
+@router.get("/video-i2v/capabilities", response_model=VideoI2VCapabilitiesResponse)
+def video_i2v_capabilities(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    video_i2v_provider: VideoProvider = Depends(get_video_i2v_provider),
+    vision_provider: ImageProvider = Depends(get_image_provider),
+) -> VideoI2VCapabilitiesResponse:
+    """Expose upload constraints, GPU/neuron limits, and capabilities for Wan 2.2 Image-to-Video."""
+    return get_video_i2v_capabilities(
+        db, current_user.user_id, video_i2v_provider, vision_provider
+    )
 
 
 @router.post(
@@ -194,6 +213,7 @@ def create_video_generation(
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
     video_provider: VideoProvider = Depends(get_video_provider),
+    video_i2v_provider: VideoProvider = Depends(get_video_i2v_provider),
     prompt_assistant: ImageProvider = Depends(get_prompt_assistant),
     storage_service: StorageService = Depends(get_storage_service),
     session_factory: sessionmaker[Session] = Depends(get_session_factory),
@@ -207,6 +227,7 @@ def create_video_generation(
         video_provider=video_provider,
         storage_service=storage_service,
         prompt_assistant=prompt_assistant,
+        video_i2v_provider=video_i2v_provider,
     )
     if should_enqueue:
         background_tasks.add_task(
@@ -215,6 +236,64 @@ def create_video_generation(
             session_factory=session_factory,
             video_provider=video_provider,
             storage_service=storage_service,
+            video_i2v_provider=video_i2v_provider,
+        )
+    return response
+
+
+@router.post(
+    "/video-i2v",
+    response_model=GenerationCreateResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def create_video_i2v_generation(
+    background_tasks: BackgroundTasks,
+    image: UploadFile = File(...),
+    prompt: str = Form(...),
+    negative_prompt: str | None = Form(None),
+    duration_seconds: int = Form(4),
+    resolution: str = Form("480p"),
+    confirm_image_rights: bool = Form(False),
+    project_id: uuid.UUID | None = Form(None),
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    video_i2v_provider: VideoProvider = Depends(get_video_i2v_provider),
+    vision_provider: ImageProvider = Depends(get_image_provider),
+    storage_service: StorageService = Depends(get_storage_service),
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
+) -> GenerationCreateResponse:
+    """Queue a persistent Image-to-Video generation job executed sequentially (concurrency=1)."""
+    raw_bytes = await image.read(MAX_UPLOAD_IMAGE_BYTES + 1)
+    if len(raw_bytes) > MAX_UPLOAD_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Uploaded image exceeds the 10 MB limit. No credits were charged.",
+        )
+
+    response, should_enqueue, prepared_bytes = submit_video_i2v_generation(
+        db,
+        user_id=current_user.user_id,
+        raw_prompt=prompt,
+        negative_prompt=negative_prompt,
+        raw_image_bytes=raw_bytes,
+        duration_seconds=duration_seconds,
+        resolution=resolution,
+        confirm_image_rights=confirm_image_rights,
+        project_id=project_id,
+        idempotency_key=idempotency_key,
+        video_i2v_provider=video_i2v_provider,
+        vision_client=vision_provider,
+        storage_service=storage_service,
+    )
+    if should_enqueue:
+        background_tasks.add_task(
+            process_video_i2v_generation_job,
+            response.job.id,
+            session_factory=session_factory,
+            video_i2v_provider=video_i2v_provider,
+            storage_service=storage_service,
+            source_image_bytes=prepared_bytes,
         )
     return response
 

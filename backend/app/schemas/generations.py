@@ -51,6 +51,32 @@ class VideoCapabilitiesResponse(BaseModel):
     estimated_gpu_seconds: int
     daily_video_used: int
     daily_video_limit: int
+    hf_gpu_seconds_used: int = 0
+    hf_gpu_seconds_limit: int = 300
+    storage_used_bytes: int
+    storage_cap_bytes: int
+
+
+class VideoI2VCapabilitiesResponse(BaseModel):
+    provider_name: str
+    model_id: str
+    vision_safety_model: str
+    is_configured: bool
+    provider_message: str
+    supported_durations: list[int]
+    supported_resolutions: list[str]
+    supported_input_mime_types: list[str]
+    max_input_bytes: int
+    supports_negative_prompt: bool
+    max_prompt_length: int
+    estimated_gpu_seconds: int
+    credit_cost: int
+    daily_video_used: int
+    daily_video_limit: int
+    hf_gpu_seconds_used: int
+    hf_gpu_seconds_limit: int
+    cf_neurons_used: int
+    cf_neurons_limit: int
     storage_used_bytes: int
     storage_cap_bytes: int
 

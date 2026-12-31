@@ -14,6 +14,8 @@ class AppDailyUsageOut(BaseModel):
     video_limit: int
     cf_neurons_used: int = 0
     cf_neurons_limit: int = 9500
+    hf_gpu_seconds_used: int = 0
+    hf_gpu_seconds_limit: int = 300
 
 
 class CreditsBalanceResponse(BaseModel):
@@ -63,6 +65,7 @@ class QuoteRequest(BaseModel):
     quality: Literal["standard", "high_quality", "standard_editing"] | None = None
     duration_seconds: Literal[4, 6, 8] | None = None
     resolution: Literal["480p", "720p"] | None = None
+    job_type: Literal["text_to_video", "image_to_video"] | None = None
 
 
 class QuoteResponse(BaseModel):
@@ -78,3 +81,5 @@ class QuoteResponse(BaseModel):
     daily_limit: int
     cf_neurons_used: int = 0
     cf_neurons_limit: int = 9500
+    hf_gpu_seconds_used: int = 0
+    hf_gpu_seconds_limit: int = 300
