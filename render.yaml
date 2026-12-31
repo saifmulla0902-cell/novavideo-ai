@@ -1,0 +1,59 @@
+services:
+  - type: web
+    name: novavideo-ai-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: >-
+      pip install --upgrade pip &&
+      pip install -r requirements.txt &&
+      python -c "from app.services.video_concat_service import resolve_ffmpeg_executable; exe = resolve_ffmpeg_executable(); print('FFmpeg ready:', exe); assert exe"
+    startCommand: >-
+      python -m alembic upgrade head &&
+      python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1 --proxy-headers
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.5
+      - key: APP_NAME
+        value: NovaVideo AI API
+      - key: APP_ENV
+        value: production
+      - key: API_V1_PREFIX
+        value: /api/v1
+      - key: FRONTEND_ORIGINS
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: novavideo-private
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: CLOUDFLARE_IMAGE_MODEL
+        value: "@cf/black-forest-labs/flux-1-schnell"
+      - key: CLOUDFLARE_IMAGE_EDIT_MODEL
+        value: "@cf/black-forest-labs/flux-2-klein-4b"
+      - key: CLOUDFLARE_TEXT_MODEL
+        value: "@cf/meta/llama-3.1-8b-instruct-fast"
+      - key: CLOUDFLARE_MODERATION_MODEL
+        value: "@cf/meta/llama-guard-3-8b"
+      - key: CLOUDFLARE_VISION_MODEL
+        value: "@cf/meta/llama-3.2-11b-vision-instruct"
+      - key: HF_TOKEN
+        sync: false
+      - key: HF_VIDEO_SPACE
+        value: Upsampler/wan-2-2-14b-text-to-video
+      - key: HF_I2V_SPACE
+        value: zerogpu-aoti/wan2-2-fp8da-aoti-faster
+      - key: HF_LTX_VIDEO_SPACE
+        value: Lightricks/LTX-2-3
+      - key: HF_VIDEO_TIMEOUT_SECONDS
+        value: "300"

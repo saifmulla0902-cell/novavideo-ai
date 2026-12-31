@@ -21,6 +21,14 @@ class SlidingWindowRateLimiter:
         cutoff = now - window_seconds
         bucket_key = (scope, key)
         with self._lock:
+            if len(self._buckets) > 500:
+                stale_keys = [
+                    k
+                    for k, entries in self._buckets.items()
+                    if not entries or entries[-1] <= cutoff
+                ]
+                for stale_k in stale_keys:
+                    del self._buckets[stale_k]
             dq = self._buckets.get(bucket_key)
             if dq is None:
                 dq = deque()
