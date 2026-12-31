@@ -184,10 +184,30 @@ export function GenerationHistoryPage() {
                 </div>
 
                 <div className="space-y-1 md:col-span-4">
-                  <p className="line-clamp-2 font-medium text-zinc-100">{job.original_prompt}</p>
-                  {job.normalized_prompt && job.normalized_prompt !== job.original_prompt && (
-                    <p className="line-clamp-1 text-[11px] text-zinc-400">
-                      Normalized: {job.normalized_prompt}
+                  <p className="line-clamp-2 font-medium text-zinc-100">
+                    <span className="text-zinc-400">Original: </span>
+                    {job.original_prompt}
+                  </p>
+                  <p className="line-clamp-2 text-[11px] text-indigo-200/90">
+                    <span className="text-zinc-400">Sent to model: </span>
+                    {job.normalized_prompt || job.original_prompt}
+                  </p>
+                  {!job.job_type.includes("image") && (
+                    <p className="font-mono text-[10px] text-zinc-500">
+                      {job.settings_json?.engine === "ltx" ? "LTX-2.3 (Audio)" : "Wan 2.2"}
+                      {job.settings_json?.resolution
+                        ? ` · ${
+                            job.settings_json.resolution === "1024p_upscaled"
+                              ? "1024p (Upscaled)"
+                              : String(job.settings_json.resolution)
+                          }`
+                        : ""}
+                      {job.settings_json?.aspect_ratio
+                        ? ` · ${String(job.settings_json.aspect_ratio)}`
+                        : ""}
+                      {job.settings_json?.engine !== "ltx" && job.settings_json?.steps != null
+                        ? ` · ${String(job.settings_json.steps)} steps · CFG ${String(job.settings_json.guidance_scale ?? 1.0)} / ${String(job.settings_json.guidance_scale_2 ?? 1.0)}`
+                        : ""}
                     </p>
                   )}
                   {job.error_message && (

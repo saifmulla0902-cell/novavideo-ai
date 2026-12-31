@@ -169,6 +169,9 @@ def test_pricing_quote_balance_and_history_endpoints(credit_ctx) -> None:
     assert video_map == {
         "video_4s_480p": 10,
         "video_4s_720p": 20,
+        "video_4s_512p_audio": 15,
+        "video_4s_720p_audio": 20,
+        "video_4s_1024p_upscaled_audio": 20,
         "video_6s_480p": 15,
         "video_6s_720p": 30,
         "video_8s_480p": 20,

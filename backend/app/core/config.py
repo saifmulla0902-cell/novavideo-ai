@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     HF_TOKEN: str | None = None
     HF_VIDEO_SPACE: str | None = None
     HF_I2V_SPACE: str = "zerogpu-aoti/wan2-2-fp8da-aoti-faster"
+    HF_LTX_VIDEO_SPACE: str = "Lightricks/LTX-2-3"
     HF_VIDEO_TIMEOUT_SECONDS: int = 300
 
     @property
@@ -108,12 +109,11 @@ class Settings(BaseSettings):
 
     @property
     def has_video_provider(self) -> bool:
-        return bool(
-            self.HF_TOKEN
-            and self.HF_TOKEN.strip()
-            and self.HF_VIDEO_SPACE
-            and self.HF_VIDEO_SPACE.strip()
+        has_space = bool(
+            (self.HF_VIDEO_SPACE and self.HF_VIDEO_SPACE.strip())
+            or (self.HF_LTX_VIDEO_SPACE and self.HF_LTX_VIDEO_SPACE.strip())
         )
+        return bool(self.HF_TOKEN and self.HF_TOKEN.strip() and has_space)
 
 
 @lru_cache

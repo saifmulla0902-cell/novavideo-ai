@@ -1,6 +1,7 @@
 from collections.abc import Callable
 import inspect
 import logging
+import math
 from pathlib import Path
 import time
 from typing import Any
@@ -47,11 +48,111 @@ ASPECT_RATIO_SPECS: dict[str, tuple[str, int, int]] = {
     "16:9": ("16:9 (832x480)", 832, 480),
     "9:16": ("9:16 (480x832)", 480, 832),
     "1:1": ("1:1 (640x640)", 640, 640),
+    "4:3": ("4:3 (768x576)", 768, 576),
+    "3:4": ("3:4 (576x768)", 576, 768),
 }
 
-DEFAULT_NEGATIVE_PROMPT = (
-    "worst quality, low quality, blurry, jittery, distorted faces, deformed limbs, static frame, watermark, subtitles"
+LTX_SUPPORTED_ASPECT_RATIOS: tuple[str, ...] = (
+    "16:9",
+    "9:16",
+    "1:1",
+    "4:3",
+    "3:4",
+    "3:2",
+    "2:3",
 )
+
+_LTX_RATIO_VALUES: dict[str, float] = {
+    "16:9": 16 / 9,
+    "9:16": 9 / 16,
+    "1:1": 1.0,
+    "4:3": 4 / 3,
+    "3:4": 3 / 4,
+    "3:2": 3 / 2,
+    "2:3": 2 / 3,
+}
+
+# Lightricks/LTX-2-3 DistilledPipeline (Stage 1 half-res + x2 spatial upscaler) requires /64 alignment.
+# "1024p_upscaled" stays within tested <= 1536x1024 (1.57 MP, 75s ZeroGPU) budget -> 1:1, 3:2, 2:3 only.
+LTX_RESOLUTION_DIMENSIONS: dict[str, dict[str, tuple[int, int]]] = {
+    "512p": {
+        "16:9": (896, 512),
+        "9:16": (512, 896),
+        "1:1": (512, 512),
+        "4:3": (768, 576),
+        "3:4": (576, 768),
+        "3:2": (768, 512),
+        "2:3": (512, 768),
+    },
+    "720p": {
+        "16:9": (1280, 704),
+        "9:16": (704, 1280),
+        "1:1": (768, 768),
+        "4:3": (1024, 768),
+        "3:4": (768, 1024),
+        "3:2": (1152, 768),
+        "2:3": (768, 1152),
+    },
+    "1024p_upscaled": {
+        "1:1": (1024, 1024),
+        "3:2": (1536, 1024),
+        "2:3": (1024, 1536),
+    },
+}
+
+LTX_ESTIMATED_GPU_SECONDS: dict[str, int] = {
+    "512p": 45,
+    "720p": 60,
+    "1024p_upscaled": 75,
+}
+
+
+def predict_ltx_aspect_ratio_from_dims(width: int, height: int) -> str:
+    """Snap arbitrary uploaded image dimensions to the closest supported LTX ratio."""
+    if width <= 0 or height <= 0:
+        return "1:1"
+    target = width / height
+    return min(
+        LTX_SUPPORTED_ASPECT_RATIOS,
+        key=lambda ratio: abs(math.log(target / _LTX_RATIO_VALUES[ratio])),
+    )
+
+
+def predict_ltx_aspect_ratio(image_path: str) -> str:
+    with Image.open(image_path) as img:
+        w, h = img.size
+    return predict_ltx_aspect_ratio_from_dims(w, h)
+
+DEFAULT_NEGATIVE_PROMPT = (
+    "worst quality, low quality, blurry, jittery, distorted faces, deformed limbs, "
+    "static frame, still image, frozen scene, no motion, watermark, subtitles"
+)
+
+
+def _clamp_param_value(
+    params: list[dict[str, Any]],
+    param_name: str,
+    requested: float,
+    *,
+    fallback_min: float,
+    fallback_max: float,
+) -> float:
+    low, high = fallback_min, fallback_max
+    for p in params:
+        pname = (p.get("parameter_name") or p.get("label") or "").strip().lower()
+        if pname == param_name.lower():
+            props = p.get("type") if isinstance(p.get("type"), dict) else {}
+            comp = p.get("component_props") if isinstance(p.get("component_props"), dict) else {}
+            min_v = props.get("minimum") if "minimum" in props else comp.get("minimum")
+            max_v = props.get("maximum") if "maximum" in props else comp.get("maximum")
+            if isinstance(min_v, (int, float)):
+                low = max(fallback_min, float(min_v))
+            if isinstance(max_v, (int, float)):
+                high = min(fallback_max, float(max_v))
+            break
+    if high < low:
+        return low
+    return max(low, min(high, float(requested)))
 
 
 class _HuggingFaceZeroGPUBase(VideoProvider):
@@ -157,6 +258,13 @@ class _HuggingFaceZeroGPUBase(VideoProvider):
         raw_params = named["/generate_video"].get("parameters") or []
         return [p for p in raw_params if isinstance(p, dict)]
 
+    def _validate_and_resolve_aspect_choice(
+        self,
+        params: list[dict[str, Any]],
+        aspect_ratio: str,
+    ) -> tuple[str, int, int]:
+        raise NotImplementedError
+
     def _await_gradio_video(
         self,
         gradio_job: Any,
@@ -232,24 +340,31 @@ class HuggingFaceWanVideoProvider(_HuggingFaceZeroGPUBase):
 
     def capabilities(self) -> VideoCapabilities:
         # Verified against live Upsampler/wan-2-2-14b-text-to-video app.py:
-        # - FIXED_FPS = 16, MAX_FRAMES_MODEL = 80 -> max 5.0s -> 4s cleanly supported (6s/8s unsupported)
-        # - Resolution band: 480p only (832x480, 480x832, 640x640); 720p unsupported
+        # - FIXED_FPS = 16, MAX_FRAMES_MODEL = 80 -> max 5.0s -> 4s cleanly supported (6s/8s via chaining)
+        # - Resolution band: 480p only (832x480, 480x832, 640x640, 768x576, 576x768)
         # - Negative prompt supported; ~39-40s ZeroGPU reservation at 4 steps
         return VideoCapabilities(
             provider_name=self.provider_name,
             model_id=self.model_id,
             supported_durations=(4,),
             supported_resolutions=("480p",),
-            supported_aspect_ratios=("16:9", "9:16", "1:1"),
+            supported_aspect_ratios=("16:9", "9:16", "1:1", "4:3", "3:4"),
             supports_image_to_video=False,
             supports_negative_prompt=True,
             max_prompt_length=1500,
             estimated_gpu_seconds=40,
+            default_steps=4,
+            max_steps=8,
+            default_guidance_scale=1.0,
+            default_guidance_scale_2=2.0,
         )
 
-    def _validate_and_resolve_aspect_choice(self, client: Any, aspect_ratio: str) -> tuple[str, int, int]:
+    def _validate_and_resolve_aspect_choice(
+        self,
+        params: list[dict[str, Any]],
+        aspect_ratio: str,
+    ) -> tuple[str, int, int]:
         expected_choice, width, height = ASPECT_RATIO_SPECS[aspect_ratio]
-        params = self._fetch_generate_video_params(client)
         param_names = {
             (p.get("parameter_name") or p.get("label") or "").strip().lower()
             for p in params
@@ -267,7 +382,16 @@ class HuggingFaceWanVideoProvider(_HuggingFaceZeroGPUBase):
                 if isinstance(choices, list) and choices:
                     if expected_choice in choices:
                         return expected_choice, width, height
-                    matched = next((c for c in choices if str(c).startswith(aspect_ratio)), None)
+                    matched = next(
+                        (
+                            c
+                            for c in choices
+                            if str(c).startswith(aspect_ratio)
+                            or aspect_ratio in str(c)
+                            or f"{width}x{height}" in str(c)
+                        ),
+                        None,
+                    )
                     if matched is not None:
                         return str(matched), width, height
                     raise ProviderExecutionError(
@@ -299,8 +423,37 @@ class HuggingFaceWanVideoProvider(_HuggingFaceZeroGPUBase):
 
         self._check_space_runtime()
         client = self._create_gradio_client()
+        params = self._fetch_generate_video_params(client)
         aspect_choice, width, height = self._validate_and_resolve_aspect_choice(
-            client, request.aspect_ratio
+            params, request.aspect_ratio
+        )
+
+        resolved_steps = int(
+            round(
+                _clamp_param_value(
+                    params, "steps", float(request.steps), fallback_min=4, fallback_max=8
+                )
+            )
+        )
+        resolved_g1 = round(
+            _clamp_param_value(
+                params,
+                "guidance_scale",
+                float(request.guidance_scale),
+                fallback_min=1.0,
+                fallback_max=5.0,
+            ),
+            2,
+        )
+        resolved_g2 = round(
+            _clamp_param_value(
+                params,
+                "guidance_scale_2",
+                float(request.guidance_scale_2),
+                fallback_min=1.0,
+                fallback_max=5.0,
+            ),
+            2,
         )
 
         prompt_text = request.normalized_prompt.strip()[: caps.max_prompt_length]
@@ -315,11 +468,11 @@ class HuggingFaceWanVideoProvider(_HuggingFaceZeroGPUBase):
             gradio_job = client.submit(
                 prompt=prompt_text,
                 aspect_ratio=aspect_choice,
-                steps=4,
+                steps=resolved_steps,
                 negative_prompt=neg_prompt,
                 duration_seconds=float(request.duration_seconds),
-                guidance_scale=1,
-                guidance_scale_2=1,
+                guidance_scale=resolved_g1,
+                guidance_scale_2=resolved_g2,
                 seed=42,
                 randomize_seed=True,
                 api_name="/generate_video",
@@ -396,12 +549,16 @@ class HuggingFaceWanI2VProvider(_HuggingFaceZeroGPUBase):
             supports_negative_prompt=True,
             max_prompt_length=1500,
             estimated_gpu_seconds=60,
+            default_steps=4,
+            max_steps=8,
+            default_guidance_scale=1.0,
+            default_guidance_scale_2=3.0,
         )
 
     def capabilities(self) -> VideoCapabilities:
         return self.i2v_capabilities()
 
-    def _inspect_i2v_endpoint(self, client: Any) -> set[str]:
+    def _inspect_i2v_endpoint(self, client: Any) -> tuple[set[str], list[dict[str, Any]]]:
         params = self._fetch_generate_video_params(client)
         param_names = {
             (p.get("parameter_name") or p.get("label") or "").strip().lower()
@@ -412,7 +569,7 @@ class HuggingFaceWanI2VProvider(_HuggingFaceZeroGPUBase):
             raise ProviderExecutionError(
                 f"Image-to-Video Space '{self._space_id}' updated its /generate_video parameters and requires API alignment."
             )
-        return param_names
+        return param_names, params
 
     def generate_video(
         self,
@@ -445,7 +602,35 @@ class HuggingFaceWanI2VProvider(_HuggingFaceZeroGPUBase):
         aspect_ratio, width, height = _predict_wan_i2v_geometry(request.source_image_path)
         self._check_space_runtime()
         client = self._create_gradio_client()
-        param_names = self._inspect_i2v_endpoint(client)
+        param_names, params = self._inspect_i2v_endpoint(client)
+
+        resolved_steps = int(
+            round(
+                _clamp_param_value(
+                    params, "steps", float(request.steps), fallback_min=4, fallback_max=8
+                )
+            )
+        )
+        resolved_g1 = round(
+            _clamp_param_value(
+                params,
+                "guidance_scale",
+                float(request.guidance_scale),
+                fallback_min=1.0,
+                fallback_max=5.0,
+            ),
+            2,
+        )
+        resolved_g2 = round(
+            _clamp_param_value(
+                params,
+                "guidance_scale_2",
+                float(request.guidance_scale_2),
+                fallback_min=1.0,
+                fallback_max=5.0,
+            ),
+            2,
+        )
 
         prompt_text = request.normalized_prompt.strip()[: caps.max_prompt_length]
         neg_prompt = (
@@ -457,11 +642,11 @@ class HuggingFaceWanI2VProvider(_HuggingFaceZeroGPUBase):
         submit_kwargs: dict[str, Any] = {
             "input_image": handle_file(request.source_image_path),
             "prompt": prompt_text,
-            "steps": 4,
+            "steps": resolved_steps,
             "negative_prompt": neg_prompt,
             "duration_seconds": float(request.duration_seconds),
-            "guidance_scale": 1,
-            "guidance_scale_2": 1,
+            "guidance_scale": resolved_g1,
+            "guidance_scale_2": resolved_g2,
             "seed": 42,
             "randomize_seed": True,
             "api_name": "/generate_video",
@@ -490,6 +675,193 @@ class HuggingFaceWanI2VProvider(_HuggingFaceZeroGPUBase):
             model_name=self._space_id,
             gpu_seconds_used=actual_gpu_seconds,
         )
+
+
+class HuggingFaceLTXVideoProvider(_HuggingFaceZeroGPUBase):
+    """
+    Hugging Face ZeroGPU Lightricks/LTX-2-3 provider for Text-to-Video and
+    Image-to-Video with native synchronized audio (24 fps, 4s single clips,
+    512p / 720p / 1024p (Upscaled)).
+    Space ID is read from Settings.HF_LTX_VIDEO_SPACE (.env).
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        http_client: httpx.Client | None = None,
+        gradio_client_factory: Callable[[str, str], Any] | None = None,
+    ) -> None:
+        super().__init__(
+            hf_token=settings.HF_TOKEN or "",
+            space_id=settings.HF_LTX_VIDEO_SPACE or "",
+            timeout_seconds=int(settings.HF_VIDEO_TIMEOUT_SECONDS),
+            http_client=http_client,
+            gradio_client_factory=gradio_client_factory,
+        )
+
+    def supports_clip_chaining(self) -> bool:
+        return False
+
+    def capabilities(self) -> VideoCapabilities:
+        return VideoCapabilities(
+            provider_name=self.provider_name,
+            model_id=self.model_id,
+            supported_durations=(4,),
+            supported_resolutions=("512p", "720p", "1024p_upscaled"),
+            supported_aspect_ratios=LTX_SUPPORTED_ASPECT_RATIOS,
+            supports_image_to_video=True,
+            supports_negative_prompt=False,
+            max_prompt_length=1500,
+            estimated_gpu_seconds=LTX_ESTIMATED_GPU_SECONDS["720p"],
+            default_steps=4,
+            max_steps=4,
+            default_guidance_scale=1.0,
+            default_guidance_scale_2=1.0,
+            supports_audio=True,
+            supports_steps=False,
+            supports_guidance=False,
+            aspect_ratios_by_resolution={
+                res: tuple(ratios.keys())
+                for res, ratios in LTX_RESOLUTION_DIMENSIONS.items()
+            },
+        )
+
+    def i2v_capabilities(self) -> VideoCapabilities:
+        return self.capabilities()
+
+    def _inspect_ltx_endpoint(
+        self, client: Any, *, is_i2v: bool
+    ) -> tuple[set[str], list[dict[str, Any]]]:
+        params = self._fetch_generate_video_params(client)
+        param_names = {
+            (p.get("parameter_name") or p.get("label") or "").strip().lower()
+            for p in params
+        }
+        required = {"prompt", "duration", "height", "width"}
+        if is_i2v:
+            required.add("input_image")
+        if not required.issubset(param_names):
+            raise ProviderExecutionError(
+                f"Video Space '{self._space_id}' updated its /generate_video parameters and requires API alignment."
+            )
+        return param_names, params
+
+    def _run_ltx_generation(
+        self,
+        request: VideoGenerationInput,
+        *,
+        is_i2v: bool,
+        on_status: Callable[[str], None] | None = None,
+    ) -> VideoGenerationOutput:
+        self._require_configured()
+        caps = self.capabilities()
+
+        if request.duration_seconds != 4:
+            raise ProviderExecutionError(
+                f"Connected LTX model ({self._space_id}) currently supports 4s videos only."
+            )
+
+        res_key = "512p" if request.resolution == "480p" else request.resolution
+        if res_key not in LTX_RESOLUTION_DIMENSIONS:
+            raise ProviderExecutionError(
+                f"Connected LTX model supports resolutions {caps.supported_resolutions} only."
+            )
+
+        aspect_ratio = (request.aspect_ratio or "").strip()
+        if is_i2v:
+            if not request.source_image_path or not Path(request.source_image_path).is_file():
+                raise ProviderExecutionError(
+                    "Prepared source image file is missing for LTX Image-to-Video."
+                )
+            if not aspect_ratio or aspect_ratio == "auto":
+                aspect_ratio = predict_ltx_aspect_ratio(request.source_image_path)
+
+        ratio_map = LTX_RESOLUTION_DIMENSIONS[res_key]
+        if aspect_ratio not in ratio_map:
+            if res_key == "1024p_upscaled":
+                raise ProviderExecutionError(
+                    "1024p (Upscaled) on LTX-2.3 is only available for 1:1, 3:2, and 2:3 aspect ratios."
+                )
+            raise ProviderExecutionError(
+                f"Connected LTX model does not support aspect ratio '{aspect_ratio}'."
+            )
+
+        width, height = ratio_map[aspect_ratio]
+        if width % 64 != 0 or height % 64 != 0:
+            raise ProviderExecutionError(
+                f"LTX-2.3 target dimensions ({width}x{height}) must be divisible by 64."
+            )
+
+        self._check_space_runtime()
+        client = self._create_gradio_client()
+        param_names, params = self._inspect_ltx_endpoint(client, is_i2v=is_i2v)
+
+        duration_val = round(
+            _clamp_param_value(
+                params, "duration", float(request.duration_seconds), fallback_min=1.0, fallback_max=10.0
+            ),
+            1,
+        )
+        prompt_text = request.normalized_prompt.strip()[: caps.max_prompt_length]
+
+        submit_kwargs: dict[str, Any] = {
+            "prompt": prompt_text,
+            "duration": duration_val,
+            "height": height,
+            "width": width,
+            "api_name": "/generate_video",
+        }
+        if "input_image" in param_names:
+            submit_kwargs["input_image"] = (
+                handle_file(request.source_image_path)
+                if is_i2v and request.source_image_path
+                else None
+            )
+        if "enhance_prompt" in param_names:
+            submit_kwargs["enhance_prompt"] = False
+        if "seed" in param_names:
+            submit_kwargs["seed"] = 42
+        if "randomize_seed" in param_names:
+            submit_kwargs["randomize_seed"] = True
+
+        infer_start = time.monotonic()
+        try:
+            gradio_job = client.submit(**submit_kwargs)
+        except Exception as exc:
+            raise _classify_gradio_error(exc, self._space_id, self._hf_token) from exc
+
+        video_bytes = self._await_gradio_video(gradio_job, on_status=on_status)
+        actual_gpu_seconds = max(1, int(round(time.monotonic() - infer_start)))
+
+        return VideoGenerationOutput(
+            video_bytes=video_bytes,
+            mime_type="video/mp4",
+            file_extension="mp4",
+            width=width,
+            height=height,
+            duration_seconds=float(request.duration_seconds),
+            aspect_ratio=aspect_ratio,
+            provider_name=self.provider_name,
+            model_name=self._space_id,
+            gpu_seconds_used=actual_gpu_seconds,
+        )
+
+    def generate_video(
+        self,
+        request: VideoGenerationInput,
+        *,
+        on_status: Callable[[str], None] | None = None,
+    ) -> VideoGenerationOutput:
+        return self._run_ltx_generation(request, is_i2v=False, on_status=on_status)
+
+    def generate_image_to_video(
+        self,
+        request: VideoGenerationInput,
+        *,
+        on_status: Callable[[str], None] | None = None,
+    ) -> VideoGenerationOutput:
+        return self._run_ltx_generation(request, is_i2v=True, on_status=on_status)
 
 
 def _extract_video_path(raw_result: Any) -> str:

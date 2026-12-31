@@ -28,10 +28,12 @@ from app.providers.base import (
 
 FLUX2_KLEIN_DIMENSIONS: dict[str, tuple[int, int]] = {
     "1:1": (1024, 1024),
-    "4:3": (1024, 768),
-    "3:4": (768, 1024),
     "16:9": (1280, 720),
     "9:16": (720, 1280),
+    "4:3": (1024, 768),
+    "3:4": (768, 1024),
+    "3:2": (1152, 768),
+    "2:3": (768, 1152),
 }
 
 QUOTA_PHRASES = (
@@ -75,13 +77,12 @@ class CloudflareImageProvider(ImageProvider):
         return bool(self._account_id and self._api_token)
 
     def capabilities(self) -> ImageCapabilities:
-        # Verified against Cloudflare Workers AI FLUX.1 schnell docs:
-        # accepts prompt (max 2048 chars), steps (max 8), optional seed;
-        # width/height/negativePrompt are ignored and outputs are 1:1 square.
+        # FLUX.1 schnell handles 1:1 (standard 4 steps / high_quality 8 steps);
+        # non-1:1 ratios route through FLUX.2 klein (fixed 4 steps, custom width/height).
         return ImageCapabilities(
             provider_name=self.provider_name,
             model_id=self._image_model,
-            supported_aspect_ratios=("1:1",),
+            supported_aspect_ratios=tuple(FLUX2_KLEIN_DIMENSIONS.keys()),
             supported_qualities=("standard", "high_quality"),
             supports_negative_prompt=False,
             max_prompt_length=2048,
@@ -155,20 +156,26 @@ class CloudflareImageProvider(ImageProvider):
         model: str,
         *,
         data: dict[str, str],
-        files: dict[str, tuple[str, bytes, str]],
+        files: dict[str, tuple[str, bytes, str]] | None = None,
         timeout: float,
     ) -> httpx.Response:
         self._require_configured()
         url = self._endpoint(model)
         headers = {"Authorization": f"Bearer {self._api_token}"}
+        # Use tuple parts inside files when no binary attachment exists so httpx strictly
+        # sends multipart/form-data (required by FLUX.2 klein even for Text-to-Image).
+        request_kwargs: dict[str, Any]
+        if files:
+            request_kwargs = {"data": data, "files": files}
+        else:
+            request_kwargs = {"files": [(k, (None, v)) for k, v in data.items()]}
+
         try:
             if self._client is not None:
-                response = self._client.post(
-                    url, headers=headers, data=data, files=files, timeout=timeout
-                )
+                response = self._client.post(url, headers=headers, timeout=timeout, **request_kwargs)
             else:
                 with httpx.Client(timeout=timeout) as client:
-                    response = client.post(url, headers=headers, data=data, files=files)
+                    response = client.post(url, headers=headers, **request_kwargs)
         except httpx.TimeoutException as exc:
             raise ProviderExecutionError("AI provider timed out while processing request.") from exc
         except httpx.HTTPError as exc:
@@ -218,6 +225,35 @@ class CloudflareImageProvider(ImageProvider):
         if request.quality not in caps.supported_qualities:
             raise ProviderExecutionError(
                 f"Unsupported image quality '{request.quality}' for {self._image_model}."
+            )
+
+        if request.aspect_ratio != "1:1":
+            if request.quality != "standard":
+                raise ProviderExecutionError(
+                    f"Model {self._image_edit_model} uses fixed 4 steps (standard quality) for non-1:1 aspect ratios."
+                )
+            width, height = FLUX2_KLEIN_DIMENSIONS[request.aspect_ratio]
+            form_data: dict[str, str] = {
+                "prompt": request.normalized_prompt.strip()[:1500],
+                "width": str(width),
+                "height": str(height),
+            }
+            if request.seed is not None:
+                form_data["seed"] = str(request.seed)
+            response = self._post_ai_multipart(
+                self._image_edit_model, data=form_data, files=None, timeout=110.0
+            )
+            image_bytes = _extract_image_bytes(response)
+            mime_type, ext, out_w, out_h = inspect_image_bytes(image_bytes)
+            return ImageGenerationOutput(
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                file_extension=ext,
+                width=out_w,
+                height=out_h,
+                aspect_ratio=request.aspect_ratio,
+                provider_name=self.provider_name,
+                model_name=self._image_edit_model,
             )
 
         steps = 8 if request.quality == "high_quality" else 4

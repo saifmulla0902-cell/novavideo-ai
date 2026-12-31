@@ -6,7 +6,9 @@
 
 See [docs/PHASE_CHECKLIST.md](docs/PHASE_CHECKLIST.md) for current phase progress and [docs/free_tier_limits.md](docs/free_tier_limits.md) for verified zero-cost provider limits.
 
-> **Third-Party AI Data Notice:** User prompts and uploaded reference images submitted for image generation, image editing, or video generation are sent from the FastAPI backend to external free-tier AI inference providers — specifically **Cloudflare Workers AI** (`@cf/black-forest-labs/flux-1-schnell`, `@cf/black-forest-labs/flux-2-klein-4b`, `@cf/meta/llama-3.2-11b-vision-instruct`, `@cf/meta/llama-3.1-8b-instruct-fast`, `@cf/meta/llama-guard-3-8b`) and the configured third-party **Hugging Face ZeroGPU Spaces** (`HF_VIDEO_SPACE`, currently `Upsampler/wan-2-2-14b-text-to-video`, and `HF_I2V_SPACE`, currently `zerogpu-aoti/wan2-2-fp8da-aoti-faster`). Do not upload or include sensitive personal, confidential, or misleading real-person likeness data. Generated outputs are saved privately to your Supabase Storage bucket (`novavideo-private`) and accessed only via short-lived signed URLs.
+> **Third-Party AI Data Notice:** User prompts and uploaded reference images submitted for image generation, image editing, or video generation are sent from the FastAPI backend to external free-tier AI inference providers — specifically **Cloudflare Workers AI** (`@cf/black-forest-labs/flux-1-schnell`, `@cf/black-forest-labs/flux-2-klein-4b`, `@cf/meta/llama-3.2-11b-vision-instruct`, `@cf/meta/llama-3.1-8b-instruct-fast`, `@cf/meta/llama-guard-3-8b`) and the configured third-party **Hugging Face ZeroGPU Spaces** (`HF_VIDEO_SPACE` currently `Upsampler/wan-2-2-14b-text-to-video`, `HF_I2V_SPACE` currently `zerogpu-aoti/wan2-2-fp8da-aoti-faster`, and `HF_LTX_VIDEO_SPACE` currently `Lightricks/LTX-2-3`). Do not upload or include sensitive personal, confidential, or misleading real-person likeness data. Generated outputs are saved privately to your Supabase Storage bucket (`novavideo-private`) and accessed only via short-lived signed URLs.
+
+> **Video Model Licenses:** Wan 2.2 checkpoints run under Apache 2.0. **`Lightricks/LTX-2-3`** runs under the **LTX-2 Community License Agreement** (free for personal/portfolio and commercial use below \$10M USD annual revenue; review license terms before scaling commercial usage).
 
 ## Project Structure
 
@@ -30,7 +32,7 @@ flowchart LR
     BE -->|SQLAlchemy / Alembic| DB[(Supabase PostgreSQL + RLS)]
     BE -->|Signed URLs / Private Upload| ST[(Supabase Storage Private Bucket)]
     BE -->|Image AI + Moderation/Prompt| CF[Cloudflare Workers AI\n10,000 Neurons/day Free]
-    BE -->|gradio_client| HF[Hugging Face ZeroGPU Space\nWan Family - 300s GPU/day Free]
+    BE -->|gradio_client| HF[Hugging Face ZeroGPU Spaces\nWan 2.2 + LTX-2.3 Audio · 300s GPU/day Free]
 ```
 
 ## Quick Start (Local Development — Phase 1)

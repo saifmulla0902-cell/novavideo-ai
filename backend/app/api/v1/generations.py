@@ -1,4 +1,5 @@
 import uuid
+from typing import Literal
 
 from fastapi import (
     APIRouter,
@@ -36,6 +37,7 @@ from app.services.generation_service import (
     get_image_capabilities,
     get_image_edit_capabilities,
     get_image_provider,
+    get_ltx_video_provider,
     get_prompt_assistant,
     get_session_factory,
     get_storage_service,
@@ -94,9 +96,12 @@ def video_capabilities(
     db: Session = Depends(get_db),
     video_provider: VideoProvider = Depends(get_video_provider),
     video_i2v_provider: VideoProvider = Depends(get_video_i2v_provider),
+    ltx_video_provider: VideoProvider = Depends(get_ltx_video_provider),
 ) -> VideoCapabilitiesResponse:
     """Expose verified durations, resolutions, aspect ratios, and quota state for connected video Spaces."""
-    return get_video_capabilities(db, current_user.user_id, video_provider, video_i2v_provider)
+    return get_video_capabilities(
+        db, current_user.user_id, video_provider, video_i2v_provider, ltx_video_provider
+    )
 
 
 @router.get("/video-i2v/capabilities", response_model=VideoI2VCapabilitiesResponse)
@@ -105,10 +110,15 @@ def video_i2v_capabilities(
     db: Session = Depends(get_db),
     video_i2v_provider: VideoProvider = Depends(get_video_i2v_provider),
     vision_provider: ImageProvider = Depends(get_image_provider),
+    ltx_video_provider: VideoProvider = Depends(get_ltx_video_provider),
 ) -> VideoI2VCapabilitiesResponse:
-    """Expose upload constraints, GPU/neuron limits, and capabilities for Wan 2.2 Image-to-Video."""
+    """Expose upload constraints, GPU/neuron limits, and capabilities for Image-to-Video Spaces."""
     return get_video_i2v_capabilities(
-        db, current_user.user_id, video_i2v_provider, vision_provider
+        db,
+        current_user.user_id,
+        video_i2v_provider,
+        vision_provider,
+        ltx_video_provider,
     )
 
 
@@ -214,6 +224,7 @@ def create_video_generation(
     db: Session = Depends(get_db),
     video_provider: VideoProvider = Depends(get_video_provider),
     video_i2v_provider: VideoProvider = Depends(get_video_i2v_provider),
+    ltx_video_provider: VideoProvider = Depends(get_ltx_video_provider),
     prompt_assistant: ImageProvider = Depends(get_prompt_assistant),
     storage_service: StorageService = Depends(get_storage_service),
     session_factory: sessionmaker[Session] = Depends(get_session_factory),
@@ -228,6 +239,7 @@ def create_video_generation(
         storage_service=storage_service,
         prompt_assistant=prompt_assistant,
         video_i2v_provider=video_i2v_provider,
+        ltx_video_provider=ltx_video_provider,
     )
     if should_enqueue:
         background_tasks.add_task(
@@ -237,6 +249,7 @@ def create_video_generation(
             video_provider=video_provider,
             storage_service=storage_service,
             video_i2v_provider=video_i2v_provider,
+            ltx_video_provider=ltx_video_provider,
         )
     return response
 
@@ -250,15 +263,22 @@ async def create_video_i2v_generation(
     background_tasks: BackgroundTasks,
     image: UploadFile = File(...),
     prompt: str = Form(...),
+    enhanced_prompt: str | None = Form(None),
     negative_prompt: str | None = Form(None),
+    engine: Literal["wan", "ltx"] = Form("wan"),
     duration_seconds: int = Form(4),
     resolution: str = Form("480p"),
+    aspect_ratio: str = Form("auto"),
+    steps: int = Form(4, ge=4, le=8),
+    guidance_scale: float = Form(1.0, ge=1.0, le=5.0),
+    guidance_scale_2: float | None = Form(None, ge=1.0, le=5.0),
     confirm_image_rights: bool = Form(False),
     project_id: uuid.UUID | None = Form(None),
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
     video_i2v_provider: VideoProvider = Depends(get_video_i2v_provider),
+    ltx_video_provider: VideoProvider = Depends(get_ltx_video_provider),
     vision_provider: ImageProvider = Depends(get_image_provider),
     storage_service: StorageService = Depends(get_storage_service),
     session_factory: sessionmaker[Session] = Depends(get_session_factory),
@@ -275,16 +295,23 @@ async def create_video_i2v_generation(
         db,
         user_id=current_user.user_id,
         raw_prompt=prompt,
+        enhanced_prompt=enhanced_prompt,
         negative_prompt=negative_prompt,
         raw_image_bytes=raw_bytes,
         duration_seconds=duration_seconds,
         resolution=resolution,
+        engine=engine,
+        aspect_ratio=aspect_ratio,
+        steps=steps,
+        guidance_scale=guidance_scale,
+        guidance_scale_2=guidance_scale_2,
         confirm_image_rights=confirm_image_rights,
         project_id=project_id,
         idempotency_key=idempotency_key,
         video_i2v_provider=video_i2v_provider,
         vision_client=vision_provider,
         storage_service=storage_service,
+        ltx_video_provider=ltx_video_provider,
     )
     if should_enqueue:
         background_tasks.add_task(
@@ -294,6 +321,7 @@ async def create_video_i2v_generation(
             video_i2v_provider=video_i2v_provider,
             storage_service=storage_service,
             source_image_bytes=prepared_bytes,
+            ltx_video_provider=ltx_video_provider,
         )
     return response
 

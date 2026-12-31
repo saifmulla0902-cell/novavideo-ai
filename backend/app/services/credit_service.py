@@ -102,7 +102,47 @@ DEFAULT_PRICING_SEED: list[dict] = [
         "credit_cost": 5,
         "spec_json": {"quality": "standard_editing"},
     },
+    {
+        "id": uuid.UUID("11111111-1111-4111-8111-111111111110"),
+        "setting_key": "video_4s_512p_audio",
+        "media_type": "video",
+        "credit_cost": 15,
+        "spec_json": {
+            "duration_seconds": 4,
+            "resolution": "512p",
+            "engine": "ltx",
+            "audio": True,
+        },
+    },
+    {
+        "id": uuid.UUID("11111111-1111-4111-8111-111111111111"),
+        "setting_key": "video_4s_720p_audio",
+        "media_type": "video",
+        "credit_cost": 20,
+        "spec_json": {
+            "duration_seconds": 4,
+            "resolution": "720p",
+            "engine": "ltx",
+            "audio": True,
+        },
+    },
+    {
+        "id": uuid.UUID("11111111-1111-4111-8111-111111111112"),
+        "setting_key": "video_4s_1024p_upscaled_audio",
+        "media_type": "video",
+        "credit_cost": 20,
+        "spec_json": {
+            "duration_seconds": 4,
+            "resolution": "1024p_upscaled",
+            "engine": "ltx",
+            "audio": True,
+        },
+    },
 ]
+
+DEFAULT_PRICING_BY_KEY: dict[str, dict] = {
+    item["setting_key"]: item for item in DEFAULT_PRICING_SEED
+}
 
 DEFAULT_SYSTEM_LIMITS: dict[str, int] = {
     "daily_image_generation_limit": 100,
@@ -115,20 +155,26 @@ DEFAULT_SYSTEM_LIMITS: dict[str, int] = {
 DEFAULT_DAILY_CF_NEURON_LIMIT = 9500
 CF_NEURON_COSTS: dict[str, int] = {
     "translation": 8,
+    "prompt_enhance": 10,
     "text_safety": 10,
     "image_safety": 16,
     "text_to_image_standard": 58,
     "text_to_image_high_quality": 96,
+    "text_to_image_klein": 105,
     "image_to_image_edit": 126,
+    "image_to_image_edit_square": 131,
 }
 
-# Verified Hugging Face ZeroGPU Wan 2.2 estimates (actual elapsed GPU seconds recorded per run)
+# Verified Hugging Face ZeroGPU estimates shared across Wan 2.2 + LTX-2.3 (actual GPUs logged per run)
 DEFAULT_DAILY_HF_GPU_SECONDS_LIMIT = 300
 HF_GPU_SECONDS_ESTIMATE: dict[str, int] = {
     "text_to_video": 40,
     "image_to_video": 60,
     "text_to_video_chained": 100,
     "image_to_video_chained": 120,
+    "ltx_512p": 45,
+    "ltx_720p": 60,
+    "ltx_1024p_upscaled": 75,
 }
 
 # Used only on SQLite (which lacks row-level SELECT FOR UPDATE across connections in tests)
@@ -475,18 +521,31 @@ def _hf_gpu_seconds_for_quote(
     if req.media_type != "video":
         return "none", 0
     resolved_type = job_type_override or req.job_type or "text_to_video"
+    if req.engine == "ltx":
+        res_key = "512p" if req.resolution in ("480p", "512p") else (req.resolution or "720p")
+        return resolved_type, HF_GPU_SECONDS_ESTIMATE.get(f"ltx_{res_key}", 60)
     if req.duration_seconds in (6, 8):
-        return resolved_type, HF_GPU_SECONDS_ESTIMATE.get(f"{resolved_type}_chained", 100)
-    return resolved_type, HF_GPU_SECONDS_ESTIMATE.get(resolved_type, 40)
+        base = HF_GPU_SECONDS_ESTIMATE.get(f"{resolved_type}_chained", 100)
+    else:
+        base = HF_GPU_SECONDS_ESTIMATE.get(resolved_type, 40)
+    steps = max(4, min(8, int(req.steps or 4)))
+    return resolved_type, max(base, round(base * (steps / 4.0)))
 
 
 def _cf_neurons_for_quote(req: QuoteRequest) -> tuple[str, int]:
     if req.media_type != "image":
         return "none", 0
     if req.quality == "standard_editing":
+        if req.aspect_ratio == "1:1":
+            return (
+                "image_to_image_edit_square",
+                CF_NEURON_COSTS["image_to_image_edit_square"],
+            )
         return "image_to_image_edit", CF_NEURON_COSTS["image_to_image_edit"]
     if req.quality == "high_quality":
         return "text_to_image_high_quality", CF_NEURON_COSTS["text_to_image_high_quality"]
+    if req.aspect_ratio and req.aspect_ratio != "1:1":
+        return "text_to_image_klein", CF_NEURON_COSTS["text_to_image_klein"]
     return "text_to_image_standard", CF_NEURON_COSTS["text_to_image_standard"]
 
 
@@ -522,27 +581,100 @@ def _resolve_pricing_key(req: QuoteRequest) -> str:
     if req.media_type == "image":
         if req.quality is None:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="quality is required for image quotes (standard, high_quality, or standard_editing).",
             )
         return f"image_{req.quality}"
 
     if req.duration_seconds is None or req.resolution is None:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="duration_seconds and resolution are required for video quotes.",
+        )
+    if req.engine == "ltx":
+        if req.duration_seconds != 4:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="LTX-2.3 with native audio currently supports 4-second videos only.",
+            )
+        if req.resolution in ("480p", "512p"):
+            return "video_4s_512p_audio"
+        if req.resolution == "720p":
+            return "video_4s_720p_audio"
+        if req.resolution == "1024p_upscaled":
+            if req.aspect_ratio and req.aspect_ratio not in ("1:1", "3:2", "2:3"):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="1024p (Upscaled) is only available for 1:1, 3:2, and 2:3 aspect ratios.",
+                )
+            return "video_4s_1024p_upscaled_audio"
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="LTX-2.3 supports 512p, 720p, and 1024p_upscaled resolutions only.",
         )
     return f"video_{req.duration_seconds}s_{req.resolution}"
 
 
+def ensure_missing_default_pricing(db: Session) -> None:
+    """Idempotently insert any new default pricing rows missing in an existing database."""
+    existing_keys = set(db.scalars(select(PricingSetting.setting_key)))
+    missing = [
+        item for item in DEFAULT_PRICING_SEED if item["setting_key"] not in existing_keys
+    ]
+    if not missing:
+        return
+    with _dialect_write_guard(db):
+        existing_keys = set(db.scalars(select(PricingSetting.setting_key)))
+        added = False
+        for item in missing:
+            if item["setting_key"] not in existing_keys:
+                db.add(
+                    PricingSetting(
+                        id=item["id"],
+                        setting_key=item["setting_key"],
+                        media_type=item["media_type"],
+                        credit_cost=item["credit_cost"],
+                        spec_json=item["spec_json"],
+                        is_active=True,
+                    )
+                )
+                added = True
+        if added:
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+
+
 def _get_active_pricing_row(db: Session, setting_key: str) -> PricingSetting:
     pricing = db.scalar(
-        select(PricingSetting).where(
-            PricingSetting.setting_key == setting_key,
-            PricingSetting.is_active.is_(True),
-        )
+        select(PricingSetting).where(PricingSetting.setting_key == setting_key)
     )
-    if pricing is None:
+    if pricing is None and setting_key in DEFAULT_PRICING_BY_KEY:
+        item = DEFAULT_PRICING_BY_KEY[setting_key]
+        with _dialect_write_guard(db):
+            pricing = db.scalar(
+                select(PricingSetting).where(PricingSetting.setting_key == setting_key)
+            )
+            if pricing is None:
+                db.add(
+                    PricingSetting(
+                        id=item["id"],
+                        setting_key=item["setting_key"],
+                        media_type=item["media_type"],
+                        credit_cost=item["credit_cost"],
+                        spec_json=item["spec_json"],
+                        is_active=True,
+                    )
+                )
+                try:
+                    db.commit()
+                except IntegrityError:
+                    db.rollback()
+                pricing = db.scalar(
+                    select(PricingSetting).where(PricingSetting.setting_key == setting_key)
+                )
+    if pricing is None or not pricing.is_active:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Pricing option '{setting_key}' is not active or supported.",
@@ -646,6 +778,7 @@ def get_credit_history(
 
 def get_pricing_catalog(db: Session) -> PricingListResponse:
     """Return active backend-authoritative pricing settings."""
+    ensure_missing_default_pricing(db)
     rows = list(
         db.scalars(
             select(PricingSetting)

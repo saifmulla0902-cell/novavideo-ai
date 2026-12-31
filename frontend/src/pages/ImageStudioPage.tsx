@@ -40,6 +40,16 @@ import { formatBytes } from "../lib/format";
 type ImageMode = "t2i" | "i2i";
 type ImageQuality = "standard" | "high_quality";
 
+const ASPECT_RATIO_LABELS: Record<string, string> = {
+  "1:1": "1:1 Square (1024×1024)",
+  "16:9": "16:9 Widescreen (1280×720)",
+  "9:16": "9:16 Portrait (720×1280)",
+  "4:3": "4:3 Standard (1024×768)",
+  "3:4": "3:4 Vertical (768×1024)",
+  "3:2": "3:2 Photo (1152×768)",
+  "2:3": "2:3 Portrait Photo (768×1152)",
+};
+
 const IN_FLIGHT_STATUSES = new Set([
   "preparing_prompt",
   "waiting_in_queue",
@@ -109,7 +119,9 @@ export function ImageStudioPage() {
         );
       });
       if (caps.supported_aspect_ratios.length > 0) {
-        setAspectRatio(caps.supported_aspect_ratios[0]);
+        setAspectRatio((prev) =>
+          caps.supported_aspect_ratios.includes(prev) ? prev : caps.supported_aspect_ratios[0],
+        );
       }
       if (editCaps.supported_aspect_ratios.length > 0) {
         setEditAspectRatio((prev) =>
@@ -135,12 +147,13 @@ export function ImageStudioPage() {
       const res = await fetchGenerationQuote(accessToken, {
         media_type: "image",
         quality: mode === "i2i" ? "standard_editing" : quality,
+        aspect_ratio: mode === "i2i" ? editAspectRatio : aspectRatio,
       });
       setQuote(res);
     } catch {
       // Errors surfaced elsewhere when submitting
     }
-  }, [accessToken, mode, quality]);
+  }, [accessToken, aspectRatio, editAspectRatio, mode, quality]);
 
   useEffect(() => {
     void loadCapabilitiesAndResume();
@@ -396,7 +409,7 @@ export function ImageStudioPage() {
               {mode === "t2i" ? "Text-to-Image Controls" : "Image-to-Image Editing"}
             </h2>
             <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-              {mode === "i2i"
+              {mode === "i2i" || aspectRatio !== "1:1"
                 ? editCapabilities?.model_id || "@cf/black-forest-labs/flux-2-klein-4b"
                 : capabilities?.model_id || "@cf/black-forest-labs/flux-1-schnell"}
             </span>
@@ -542,50 +555,81 @@ export function ImageStudioPage() {
                     onChange={(e) => setEditAspectRatio(e.target.value)}
                     className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
                   >
-                    {(editCapabilities?.supported_aspect_ratios ?? ["1:1", "4:3", "3:4", "16:9", "9:16"]).map(
-                      (ratio) => (
-                        <option key={ratio} value={ratio}>
-                          {ratio} (~1 MP output)
-                        </option>
-                      ),
-                    )}
+                    {(
+                      editCapabilities?.supported_aspect_ratios ?? [
+                        "1:1",
+                        "16:9",
+                        "9:16",
+                        "4:3",
+                        "3:4",
+                        "3:2",
+                        "2:3",
+                      ]
+                    ).map((ratio) => (
+                      <option key={ratio} value={ratio}>
+                        {ASPECT_RATIO_LABELS[ratio] ?? ratio}
+                      </option>
+                    ))}
                   </select>
                 </div>
               ) : (
                 <div className="grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <label htmlFor="image-aspect" className="mb-1.5 block text-xs font-medium text-zinc-300">
+                      Aspect Ratio
+                    </label>
+                    <select
+                      id="image-aspect"
+                      value={aspectRatio}
+                      onChange={(e) => {
+                        const nextRatio = e.target.value;
+                        setAspectRatio(nextRatio);
+                        if (nextRatio !== "1:1" && quality !== "standard") {
+                          setQuality("standard");
+                        }
+                        setIdempotencyKey(generateIdempotencyKey());
+                      }}
+                      className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
+                    >
+                      {(
+                        capabilities?.supported_aspect_ratios ?? [
+                          "1:1",
+                          "16:9",
+                          "9:16",
+                          "4:3",
+                          "3:4",
+                          "3:2",
+                          "2:3",
+                        ]
+                      ).map((ratio) => (
+                        <option key={ratio} value={ratio}>
+                          {ASPECT_RATIO_LABELS[ratio] ?? ratio}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
                   <div>
                     <label htmlFor="image-quality" className="mb-1.5 block text-xs font-medium text-zinc-300">
                       Quality Selection
                     </label>
                     <select
                       id="image-quality"
-                      value={quality}
+                      value={aspectRatio !== "1:1" ? "standard" : quality}
                       onChange={(e) => {
                         setQuality(e.target.value as ImageQuality);
                         setIdempotencyKey(generateIdempotencyKey());
                       }}
                       className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
                     >
-                      <option value="standard">Standard · 4 steps (5 credits)</option>
-                      <option value="high_quality">High-Quality · 8 steps (10 credits)</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label htmlFor="image-aspect" className="mb-1.5 block text-xs font-medium text-zinc-300">
-                      Aspect Ratio (Model Supported)
-                    </label>
-                    <select
-                      id="image-aspect"
-                      value={aspectRatio}
-                      onChange={(e) => setAspectRatio(e.target.value)}
-                      className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
-                    >
-                      {(capabilities?.supported_aspect_ratios ?? ["1:1"]).map((ratio) => (
-                        <option key={ratio} value={ratio}>
-                          {ratio} Square (FLUX.1 schnell native)
-                        </option>
-                      ))}
+                      {aspectRatio !== "1:1" ? (
+                        <option value="standard">Standard · 4 fixed steps (5 credits)</option>
+                      ) : (
+                        <>
+                          <option value="standard">Standard · 4 steps (5 credits)</option>
+                          <option value="high_quality">High-Quality · 8 steps (10 credits)</option>
+                        </>
+                      )}
                     </select>
                   </div>
                 </div>
@@ -627,8 +671,10 @@ export function ImageStudioPage() {
                 </select>
                 <span className="block text-zinc-500">
                   {mode === "i2i"
-                    ? "FLUX.2 klein accepts <512px reference images (resized automatically) at fixed 4 steps; vision + text safety checks run before charging."
-                    : "FLUX.1 schnell natively outputs 1:1 square images and does not accept negative prompts."}
+                    ? `FLUX.2 klein edits <512px reference images at fixed 4 steps (~${editAspectRatio === "1:1" ? 131 : 126} Neurons + safety); vision + text safety checks run before charging.`
+                    : aspectRatio !== "1:1"
+                      ? `FLUX.2 klein generates ${ASPECT_RATIO_LABELS[aspectRatio] ?? aspectRatio} at fixed 4 steps (~105 Neurons + safety). Switch to 1:1 to use FLUX.1 schnell (8-step High-Quality option).`
+                      : `FLUX.1 schnell generates 1:1 square images (~${quality === "high_quality" ? 96 : 58} Neurons + safety) and does not accept negative prompts.`}
                 </span>
               </div>
 

@@ -102,6 +102,14 @@ class VideoCapabilities:
     supports_negative_prompt: bool = True
     max_prompt_length: int = 1500
     estimated_gpu_seconds: int = 40
+    default_steps: int = 4
+    max_steps: int = 8
+    default_guidance_scale: float = 1.0
+    default_guidance_scale_2: float = 2.0
+    supports_audio: bool = False
+    supports_steps: bool = True
+    supports_guidance: bool = True
+    aspect_ratios_by_resolution: dict[str, tuple[str, ...]] | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +121,10 @@ class VideoGenerationInput:
     resolution: str = "480p"
     aspect_ratio: str = "16:9"
     source_image_path: str | None = None
+    steps: int = 4
+    guidance_scale: float = 1.0
+    guidance_scale_2: float = 2.0
+    include_audio: bool = False
 
 
 @dataclass(frozen=True)

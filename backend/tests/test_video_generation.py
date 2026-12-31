@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
+from app.api.v1.prompts import get_prompt_ai_client
 from app.core.config import Settings, get_settings
 from app.db.base import Base
 from app.db.models import CreditLedger, CreditWallet, GenerationJob
@@ -98,11 +99,21 @@ class FakePromptAssistant(ImageProvider):
         max_tokens: int = 350,
         temperature: float = 0.0,
     ) -> str:
+        sys_msg = messages[0].get("content", "") if messages else ""
         content = messages[-1]["content"]
+        if "motion prompt enhancer" in sys_msg:
+            return (
+                '{"enhanced_prompt": "Rain gently begins falling over a dark road as people step out of parked cars to photograph playful elephants splashing in puddles, smooth cinematic tracking shot."}'
+            )
         if "dikhao" in content or "dheere" in content:
             return (
                 '{"detected_language": "hi-Latn", '
                 '"normalized_prompt": "A futuristic city at night with glowing neon lights and camera slowly moving between buildings"}'
+            )
+        if "hatiyo" in content or "gadiya" in content:
+            return (
+                '{"detected_language": "hi-Latn", '
+                '"normalized_prompt": "Rain starts falling slowly over parked cars on a road as people step out to photograph elephants playing in the rain, animate this and show me an image."}'
             )
         return f'{{"detected_language": "en", "normalized_prompt": "{content}"}}'
 
@@ -140,7 +151,7 @@ class FakeVideoProvider(VideoProvider):
             model_id=self.model_id,
             supported_durations=(4,),
             supported_resolutions=("480p",),
-            supported_aspect_ratios=("16:9", "9:16", "1:1"),
+            supported_aspect_ratios=("16:9", "9:16", "1:1", "4:3", "3:4"),
             supports_image_to_video=False,
             supports_negative_prompt=True,
             max_prompt_length=1500,
@@ -175,9 +186,13 @@ class FakeVideoProvider(VideoProvider):
                     f"Video Space '{self.model_id}' changed its API and no longer exposes /generate_video."
                 )
 
-            dims = {"16:9": (832, 480), "9:16": (480, 832), "1:1": (640, 640)}[
-                request.aspect_ratio
-            ]
+            dims = {
+                "16:9": (832, 480),
+                "9:16": (480, 832),
+                "1:1": (640, 640),
+                "4:3": (768, 576),
+                "3:4": (576, 768),
+            }[request.aspect_ratio]
             return VideoGenerationOutput(
                 video_bytes=make_valid_mp4_bytes(4096),
                 mime_type="video/mp4",
@@ -279,6 +294,7 @@ def phase6_ctx(tmp_path):
     app.dependency_overrides[get_session_factory] = lambda: TestingSessionLocal
     app.dependency_overrides[get_video_provider] = lambda: fake_video
     app.dependency_overrides[get_prompt_assistant] = lambda: fake_prompt
+    app.dependency_overrides[get_prompt_ai_client] = lambda: fake_prompt
     app.dependency_overrides[get_storage_service] = lambda: fake_storage
 
     client = TestClient(app)
@@ -375,7 +391,7 @@ def test_video_capabilities_unconfigured_and_unsupported_options(phase6_ctx) -> 
     assert data["model_id"] == "Upsampler/wan-2-2-14b-text-to-video"
     assert data["supported_durations"] == [4]
     assert data["supported_resolutions"] == ["480p"]
-    assert data["supported_aspect_ratios"] == ["16:9", "9:16", "1:1"]
+    assert data["supported_aspect_ratios"] == ["16:9", "9:16", "1:1", "4:3", "3:4"]
     assert data["daily_video_limit"] == 5
 
     # Unsupported duration / resolution / ratio rejected cleanly
@@ -711,3 +727,181 @@ def test_video_app_wide_limit_5_and_cancel_timeout_recovery(phase6_ctx) -> None:
 
     bal_c = client.get("/api/v1/credits/balance", headers={"Authorization": f"Bearer {tok_c}"})
     assert bal_c.json()["video"]["balance"] == 10
+
+
+def test_hinglish_connector_detection_meta_strip_and_prompt_enhancer_workflow(phase6_ctx) -> None:
+    from app.services.prompt_service import detect_language_heuristic
+
+    # Casual Hinglish spellings with connectors must detect hi-Latn while English stays en
+    assert (
+        detect_language_heuristic(
+            "rod pe khada ho our barish ka mosam ho our dhire dhire rain aa raaha hai "
+            "our jo gadiya khadi hai usme ke log uatar kar hatiyo ki photo khich rahe hai our hati khel rahe hai"
+        )
+        == "hi-Latn"
+    )
+    assert detect_language_heuristic("hathi road pe chal raha h") == "hi-Latn"
+    assert detect_language_heuristic("Our calm ocean waves at sunrise") == "en"
+    assert detect_language_heuristic("Wide sunset valley road") == "en"
+
+    client, _, fake_video, _, _, _ = phase6_ctx
+    _, token = _sync_user(client, "enhancer@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    hinglish = "gadiya khadi hai log uatar kar hatiyo ki photo khich rahe hai"
+    # 1. Analyze endpoint strips accidental meta-phrases and preserves video actions
+    an_res = client.post(
+        "/api/v1/prompts/analyze",
+        headers=headers,
+        json={"prompt": hinglish, "media_type": "video"},
+    )
+    assert an_res.status_code == 200
+    an_data = an_res.json()
+    assert an_data["detected_language"] == "hi-Latn"
+    assert "elephants playing" in an_data["normalized_prompt"]
+    assert "show me an image" not in an_data["normalized_prompt"].lower()
+    assert "animate this" not in an_data["normalized_prompt"].lower()
+
+    # 2. Optional enhancer returns editable motion prompt preview without charging video credits
+    enh_res = client.post(
+        "/api/v1/prompts/enhance",
+        headers=headers,
+        json={"prompt": hinglish, "mode": "text_to_video"},
+    )
+    assert enh_res.status_code == 200
+    enh_data = enh_res.json()
+    assert enh_data["is_safe"] is True
+    assert enh_data["original_prompt"] == hinglish
+    assert "elephants" in enh_data["normalized_prompt"].lower()
+    assert "tracking shot" in enh_data["enhanced_prompt"].lower()
+    assert client.get("/api/v1/credits/balance", headers=headers).json()["video"]["balance"] == 20
+
+    # 3. Unsafe draft returns is_safe=False without wasting credits
+    bad_enh = client.post(
+        "/api/v1/prompts/enhance",
+        headers=headers,
+        json={"prompt": "Deepfake video of a politician at rally", "mode": "text_to_video"},
+    )
+    assert bad_enh.status_code == 200
+    assert bad_enh.json()["is_safe"] is False
+
+    # 4. Unsafe enhanced_prompt override is blocked BEFORE charging video credits
+    bad_override = client.post(
+        "/api/v1/generations/video",
+        headers={**headers, "Idempotency-Key": "enh-unsafe-override"},
+        json={
+            "prompt": hinglish,
+            "enhanced_prompt": "Fake nude scene of a celebrity politician",
+            "duration_seconds": 4,
+            "resolution": "480p",
+            "aspect_ratio": "16:9",
+        },
+    )
+    assert bad_override.status_code == 400
+    assert client.get("/api/v1/credits/balance", headers=headers).json()["video"]["balance"] == 20
+
+    # 5. Safe generation with reviewed enhanced_prompt + custom steps & guidance preserves BOTH original and sent prompts
+    gen = client.post(
+        "/api/v1/generations/video",
+        headers={**headers, "Idempotency-Key": "enh-gen-1"},
+        json={
+            "prompt": hinglish,
+            "enhanced_prompt": enh_data["enhanced_prompt"],
+            "duration_seconds": 4,
+            "resolution": "480p",
+            "aspect_ratio": "16:9",
+            "steps": 6,
+            "guidance_scale": 1.5,
+            "guidance_scale_2": 3.5,
+        },
+    )
+    assert gen.status_code == 202
+    job_id = gen.json()["job"]["id"]
+    job = client.get(f"/api/v1/generations/{job_id}/status", headers=headers).json()["job"]
+    assert job["status"] == "completed"
+    assert job["original_prompt"] == hinglish
+    assert job["normalized_prompt"] == enh_data["enhanced_prompt"]
+    assert job["settings_json"]["used_prompt_enhancer"] is True
+    assert job["settings_json"]["literal_normalized_prompt"] == an_data["normalized_prompt"]
+    assert job["settings_json"]["steps"] == 6
+    assert job["settings_json"]["guidance_scale"] == 1.5
+    assert job["settings_json"]["guidance_scale_2"] == 3.5
+
+    sent_input = fake_video.calls[-1]
+    assert sent_input.original_prompt == hinglish
+    assert sent_input.normalized_prompt == enh_data["enhanced_prompt"]
+    assert sent_input.steps == 6
+    assert sent_input.guidance_scale == 1.5
+    assert sent_input.guidance_scale_2 == 3.5
+
+
+def test_huggingface_provider_forwards_steps_and_clamps_guidance_bounds(tmp_path) -> None:
+    running_http = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"runtime": {"stage": "RUNNING"}})
+        )
+    )
+    out_file = tmp_path / "wan_out.mp4"
+    out_file.write_bytes(make_valid_mp4_bytes(4096))
+
+    captured_submit: dict = {}
+
+    class BoundedGradioJob:
+        def done(self):
+            return True
+
+        def status(self):
+            return None
+
+        def result(self, timeout=15):
+            return str(out_file)
+
+    class BoundedGradioClient:
+        def view_api(self, **_kw):
+            return {
+                "named_endpoints": {
+                    "/generate_video": {
+                        "parameters": [
+                            {"parameter_name": "prompt"},
+                            {"parameter_name": "aspect_ratio", "type": {"enum": ["16:9 (832x480)", "9:16 (480x832)", "1:1 (640x640)"]}},
+                            {"parameter_name": "duration_seconds"},
+                            {"parameter_name": "steps", "type": {"minimum": 4, "maximum": 6}},
+                            {"parameter_name": "guidance_scale", "type": {"minimum": 1.0, "maximum": 3.0}},
+                            {"parameter_name": "guidance_scale_2", "type": {"minimum": 1.0, "maximum": 4.0}},
+                        ]
+                    }
+                }
+            }
+
+        def submit(self, **kwargs):
+            captured_submit.update(kwargs)
+            return BoundedGradioJob()
+
+    settings = Settings(
+        _env_file=None,
+        HF_TOKEN="hf_secret_12345",
+        HF_VIDEO_SPACE="Upsampler/wan-2-2-14b-text-to-video",
+    )
+    provider = HuggingFaceWanVideoProvider(
+        settings,
+        http_client=running_http,
+        gradio_client_factory=lambda _s, _t: BoundedGradioClient(),
+    )
+    res = provider.generate_video(
+        VideoGenerationInput(
+            original_prompt="Elephants walking in slow falling rain",
+            normalized_prompt="Elephants walking in slow falling rain, smooth camera tracking",
+            duration_seconds=4,
+            resolution="480p",
+            aspect_ratio="16:9",
+            steps=8,
+            guidance_scale=1.5,
+            guidance_scale_2=5.0,
+        )
+    )
+    assert res.aspect_ratio == "16:9"
+    assert res.width == 832 and res.height == 480
+    assert captured_submit["steps"] == 6  # clamped to Space max=6
+    assert captured_submit["guidance_scale"] == 1.5
+    assert captured_submit["guidance_scale_2"] == 4.0  # clamped to Space max=4.0
+    assert "still image" in captured_submit["negative_prompt"]

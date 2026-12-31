@@ -15,6 +15,8 @@ import {
   Sparkles,
   Upload,
   Video,
+  Volume2,
+  Wand2,
   X,
 } from "lucide-react";
 import { EmptyStateCard, PageHeader, SurfaceCard } from "../components/ui";
@@ -25,6 +27,7 @@ import {
   cancelGenerationJob,
   createVideoGeneration,
   createVideoI2VGeneration,
+  enhancePromptText,
   fetchGenerationsHistory,
   fetchGenerationQuote,
   fetchGenerationStatus,
@@ -33,6 +36,7 @@ import {
   fetchVideoI2VCapabilities,
   type GenerationJobOut,
   type PromptAnalysisResponse,
+  type PromptEnhanceResponse,
   type QuoteResponse,
   type VideoCapabilitiesResponse,
   type VideoI2VCapabilitiesResponse,
@@ -41,6 +45,62 @@ import { fetchProjects, type ProjectOut } from "../lib/projectsApi";
 import { formatBytes } from "../lib/format";
 
 type VideoMode = "t2v" | "i2v";
+type VideoEngine = "wan" | "ltx";
+
+const LTX_UPSCALE_RATIOS = new Set(["1:1", "3:2", "2:3"]);
+const LTX_DEFAULT_RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"] as const;
+const WAN_DEFAULT_RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4"] as const;
+
+const LTX_RATIO_VALUES: Record<string, number> = {
+  "16:9": 16 / 9,
+  "9:16": 9 / 16,
+  "1:1": 1,
+  "4:3": 4 / 3,
+  "3:4": 3 / 4,
+  "3:2": 3 / 2,
+  "2:3": 2 / 3,
+};
+
+const LTX_PIXEL_MAP: Record<string, Record<string, string>> = {
+  "512p": {
+    "16:9": "896×512",
+    "9:16": "512×896",
+    "1:1": "512×512",
+    "4:3": "768×576",
+    "3:4": "576×768",
+    "3:2": "768×512",
+    "2:3": "512×768",
+  },
+  "720p": {
+    "16:9": "1280×704",
+    "9:16": "704×1280",
+    "1:1": "768×768",
+    "4:3": "1024×768",
+    "3:4": "768×1024",
+    "3:2": "1152×768",
+    "2:3": "768×1152",
+  },
+  "1024p_upscaled": {
+    "1:1": "1024×1024",
+    "3:2": "1536×1024",
+    "2:3": "1024×1536",
+  },
+};
+
+function detectClosestLtxRatio(width: number, height: number): string {
+  if (width <= 0 || height <= 0) return "1:1";
+  const target = width / height;
+  let best = "1:1";
+  let bestDiff = Number.POSITIVE_INFINITY;
+  for (const ratio of LTX_DEFAULT_RATIOS) {
+    const diff = Math.abs(Math.log(target / LTX_RATIO_VALUES[ratio]));
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = ratio;
+    }
+  }
+  return best;
+}
 
 const IN_FLIGHT_STATUSES = new Set([
   "preparing_prompt",
@@ -70,11 +130,16 @@ export function VideoStudioPage() {
   const accessToken = session?.access_token;
 
   const [mode, setMode] = useState<VideoMode>("t2v");
+  const [engine, setEngine] = useState<VideoEngine>("wan");
   const [prompt, setPrompt] = useState("");
   const [negativePrompt, setNegativePrompt] = useState("");
   const [durationSeconds, setDurationSeconds] = useState<number>(4);
   const [resolution, setResolution] = useState<string>("480p");
   const [aspectRatio, setAspectRatio] = useState<string>("16:9");
+  const [i2vAspectRatio, setI2VAspectRatio] = useState<string>("auto");
+  const [detectedUploadRatio, setDetectedUploadRatio] = useState<string | null>(null);
+  const [steps, setSteps] = useState<number>(4);
+  const [guidancePreset, setGuidancePreset] = useState<"balanced" | "raw" | "strong">("balanced");
   const [idempotencyKey, setIdempotencyKey] = useState(() => generateIdempotencyKey());
 
   const [capabilities, setCapabilities] = useState<VideoCapabilitiesResponse | null>(null);
@@ -87,6 +152,10 @@ export function VideoStudioPage() {
   const [quote, setQuote] = useState<QuoteResponse | null>(null);
   const [analysis, setAnalysis] = useState<PromptAnalysisResponse | null>(null);
   const [analyzingPrompt, setAnalyzingPrompt] = useState(false);
+  const [enhanceResult, setEnhanceResult] = useState<PromptEnhanceResponse | null>(null);
+  const [enhancingPrompt, setEnhancingPrompt] = useState(false);
+  const [enhancedPreviewText, setEnhancedPreviewText] = useState("");
+  const [useEnhancedPrompt, setUseEnhancedPrompt] = useState(false);
 
   const [activeJob, setActiveJob] = useState<GenerationJobOut | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -112,15 +181,17 @@ export function VideoStudioPage() {
     const t2vPromise = fetchVideoCapabilities(accessToken)
       .then((caps) => {
         setCapabilities(caps);
-        if (caps.supported_durations.length > 0) {
+        if (engine === "wan" && caps.supported_durations.length > 0) {
           setDurationSeconds((prev) =>
             caps.supported_durations.includes(prev) ? prev : caps.supported_durations[0],
           );
         }
-        if (caps.supported_resolutions.length > 0) {
-          setResolution(caps.supported_resolutions[0]);
+        if (engine === "wan" && caps.supported_resolutions.length > 0) {
+          setResolution((prev) =>
+            caps.supported_resolutions.includes(prev) ? prev : caps.supported_resolutions[0],
+          );
         }
-        if (caps.supported_aspect_ratios.length > 0) {
+        if (engine === "wan" && caps.supported_aspect_ratios.length > 0) {
           setAspectRatio((prev) =>
             caps.supported_aspect_ratios.includes(prev) ? prev : caps.supported_aspect_ratios[0],
           );
@@ -167,17 +238,72 @@ export function VideoStudioPage() {
 
     await Promise.all([t2vPromise, i2vPromise, historyPromise, projectsPromise]);
     setLoadingCaps(false);
-  }, [accessToken]);
+  }, [accessToken, engine]);
+
+  const effectiveLtxRatio =
+    mode === "i2v"
+      ? i2vAspectRatio === "auto"
+        ? detectedUploadRatio
+        : i2vAspectRatio
+      : aspectRatio;
+  const canUse1024pUpscaled =
+    engine === "ltx" &&
+    Boolean(effectiveLtxRatio && LTX_UPSCALE_RATIOS.has(effectiveLtxRatio));
+
+  useEffect(() => {
+    if (engine === "ltx") {
+      if (durationSeconds !== 4) {
+        setDurationSeconds(4);
+      }
+      if (
+        resolution !== "512p" &&
+        resolution !== "720p" &&
+        resolution !== "1024p_upscaled"
+      ) {
+        setResolution("720p");
+      } else if (resolution === "1024p_upscaled" && !canUse1024pUpscaled) {
+        setResolution("720p");
+      }
+    } else {
+      if (resolution !== "480p") {
+        setResolution("480p");
+      }
+      const allowedWanRatios = capabilities?.supported_aspect_ratios ?? [...WAN_DEFAULT_RATIOS];
+      if (!allowedWanRatios.includes(aspectRatio)) {
+        setAspectRatio(allowedWanRatios[0] ?? "16:9");
+      }
+    }
+  }, [aspectRatio, canUse1024pUpscaled, capabilities, durationSeconds, engine, resolution]);
 
   const loadQuote = useCallback(async () => {
     if (!accessToken) return;
     setQuote(null);
+    const quoteRes =
+      engine === "ltx"
+        ? resolution === "512p" || resolution === "720p" || resolution === "1024p_upscaled"
+          ? resolution === "1024p_upscaled" && !canUse1024pUpscaled
+            ? "720p"
+            : resolution
+          : "720p"
+        : "480p";
+    const quoteDur = engine === "ltx" ? 4 : (durationSeconds as 4 | 6 | 8);
+    const quoteRatio =
+      engine === "ltx"
+        ? mode === "i2v"
+          ? i2vAspectRatio === "auto"
+            ? detectedUploadRatio ?? "16:9"
+            : i2vAspectRatio
+          : aspectRatio
+        : aspectRatio;
     try {
       const res = await fetchGenerationQuote(accessToken, {
         media_type: "video",
-        duration_seconds: durationSeconds as 4 | 6 | 8,
-        resolution: resolution as "480p" | "720p",
+        engine,
+        duration_seconds: quoteDur as 4 | 6 | 8,
+        resolution: quoteRes as "480p" | "512p" | "720p" | "1024p_upscaled",
+        aspect_ratio: quoteRatio,
         job_type: mode === "i2v" ? "image_to_video" : "text_to_video",
+        steps: engine === "ltx" ? 4 : steps,
       });
       setQuote(res);
     } catch (err) {
@@ -187,7 +313,18 @@ export function VideoStudioPage() {
         );
       }
     }
-  }, [accessToken, durationSeconds, mode, resolution]);
+  }, [
+    accessToken,
+    aspectRatio,
+    canUse1024pUpscaled,
+    detectedUploadRatio,
+    durationSeconds,
+    engine,
+    i2vAspectRatio,
+    mode,
+    resolution,
+    steps,
+  ]);
 
   useEffect(() => {
     void loadCapabilitiesAndResume();
@@ -228,7 +365,7 @@ export function VideoStudioPage() {
     setAnalyzingPrompt(true);
     setErrorMsg(null);
     try {
-      const res = await analyzePromptText(accessToken, prompt.trim());
+      const res = await analyzePromptText(accessToken, prompt.trim(), "video");
       setAnalysis(res);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Prompt analysis failed.");
@@ -237,12 +374,45 @@ export function VideoStudioPage() {
     }
   };
 
+  const handleEnhancePrompt = async () => {
+    if (!accessToken || prompt.trim().length < 3) return;
+    setEnhancingPrompt(true);
+    setErrorMsg(null);
+    try {
+      const res = await enhancePromptText(
+        accessToken,
+        prompt.trim(),
+        mode === "i2v" ? "image_to_video" : "text_to_video",
+      );
+      setEnhanceResult(res);
+      setEnhancedPreviewText(res.enhanced_prompt);
+      setUseEnhancedPrompt(res.is_safe);
+      setIdempotencyKey(generateIdempotencyKey());
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Prompt enhancement failed.");
+    } finally {
+      setEnhancingPrompt(false);
+    }
+  };
+
+  const resolvedGuidanceScales = (): { g1: number; g2: number } => {
+    if (guidancePreset === "raw") {
+      return { g1: 1.0, g2: 1.0 };
+    }
+    if (guidancePreset === "strong") {
+      return { g1: 1.5, g2: 3.5 };
+    }
+    const defaultG2 = mode === "i2v" ? 3.0 : 2.0;
+    return { g1: 1.0, g2: defaultG2 };
+  };
+
   const handleFileSelected = (file: File | null) => {
     setErrorMsg(null);
     if (!file) {
       if (uploadPreviewUrl) URL.revokeObjectURL(uploadPreviewUrl);
       setUploadFile(null);
       setUploadPreviewUrl(null);
+      setDetectedUploadRatio(null);
       return;
     }
 
@@ -258,8 +428,17 @@ export function VideoStudioPage() {
     }
 
     if (uploadPreviewUrl) URL.revokeObjectURL(uploadPreviewUrl);
+    const nextUrl = URL.createObjectURL(file);
     setUploadFile(file);
-    setUploadPreviewUrl(URL.createObjectURL(file));
+    setUploadPreviewUrl(nextUrl);
+    setDetectedUploadRatio(null);
+    const probe = new window.Image();
+    probe.onload = () => {
+      if (probe.naturalWidth > 0 && probe.naturalHeight > 0) {
+        setDetectedUploadRatio(detectClosestLtxRatio(probe.naturalWidth, probe.naturalHeight));
+      }
+    };
+    probe.src = nextUrl;
     setIdempotencyKey(generateIdempotencyKey());
   };
 
@@ -282,17 +461,36 @@ export function VideoStudioPage() {
         return;
       }
 
+      const { g1, g2 } = resolvedGuidanceScales();
+      const enhancedOverride =
+        useEnhancedPrompt && enhancedPreviewText.trim().length >= 3
+          ? enhancedPreviewText.trim()
+          : null;
+
       setSubmitting(true);
       setErrorMsg(null);
+      const submitResolution =
+        engine === "ltx"
+          ? resolution === "1024p_upscaled" && !canUse1024pUpscaled
+            ? "720p"
+            : resolution
+          : resolution;
       try {
         const created = await createVideoI2VGeneration(
           accessToken,
           {
             imageFile: uploadFile,
             prompt: prompt.trim(),
-            negative_prompt: negativePrompt.trim() ? negativePrompt.trim() : null,
-            duration_seconds: durationSeconds,
-            resolution,
+            enhanced_prompt: enhancedOverride,
+            negative_prompt:
+              engine === "wan" && negativePrompt.trim() ? negativePrompt.trim() : null,
+            engine,
+            duration_seconds: engine === "ltx" ? 4 : durationSeconds,
+            resolution: submitResolution,
+            aspect_ratio: engine === "ltx" ? i2vAspectRatio : "auto",
+            steps: engine === "ltx" ? 4 : steps,
+            guidance_scale: engine === "ltx" ? 1.0 : g1,
+            guidance_scale_2: engine === "ltx" ? 1.0 : g2,
             confirm_image_rights: confirmImageRights,
             project_id: selectedProjectId || userState?.default_project?.id || null,
           },
@@ -311,17 +509,35 @@ export function VideoStudioPage() {
       return;
     }
 
+    const { g1, g2 } = resolvedGuidanceScales();
+    const enhancedOverride =
+      useEnhancedPrompt && enhancedPreviewText.trim().length >= 3
+        ? enhancedPreviewText.trim()
+        : null;
+
     setSubmitting(true);
     setErrorMsg(null);
+    const submitResolution =
+      engine === "ltx"
+        ? resolution === "1024p_upscaled" && !canUse1024pUpscaled
+          ? "720p"
+          : resolution
+        : resolution;
     try {
       const created = await createVideoGeneration(
         accessToken,
         {
           prompt: prompt.trim(),
-          negative_prompt: negativePrompt.trim() ? negativePrompt.trim() : null,
-          duration_seconds: durationSeconds,
-          resolution,
+          enhanced_prompt: enhancedOverride,
+          negative_prompt:
+            engine === "wan" && negativePrompt.trim() ? negativePrompt.trim() : null,
+          engine,
+          duration_seconds: engine === "ltx" ? 4 : durationSeconds,
+          resolution: submitResolution,
           aspect_ratio: aspectRatio,
+          steps: engine === "ltx" ? 4 : steps,
+          guidance_scale: engine === "ltx" ? 1.0 : g1,
+          guidance_scale_2: engine === "ltx" ? 1.0 : g2,
           project_id: selectedProjectId || userState?.default_project?.id || null,
         },
         idempotencyKey,
@@ -376,11 +592,30 @@ export function VideoStudioPage() {
   };
 
   const videoWallet = userState?.wallets.video;
-  const activeCaps = mode === "i2v" ? i2vCapabilities : capabilities;
-  const expectedPricingKey = `video_${durationSeconds}s_${resolution}`;
+  const activeWanCaps = mode === "i2v" ? i2vCapabilities : capabilities;
+  const activeLtxCaps = (mode === "i2v" ? i2vCapabilities?.ltx : capabilities?.ltx) ?? null;
+  const activeCaps = activeWanCaps;
+  const activeEngineCaps = engine === "ltx" ? activeLtxCaps : activeWanCaps;
+  const expectedPricingKey =
+    engine === "ltx"
+      ? resolution === "512p"
+        ? "video_4s_512p_audio"
+        : resolution === "1024p_upscaled" && canUse1024pUpscaled
+          ? "video_4s_1024p_upscaled_audio"
+          : "video_4s_720p_audio"
+      : `video_${durationSeconds}s_${resolution}`;
   const activeQuote = quote && quote.pricing_key === expectedPricingKey ? quote : null;
-  const fallbackCost = durationSeconds === 8 ? 20 : durationSeconds === 6 ? 15 : 10;
-  const providerReady = activeCaps?.is_configured ?? false;
+  const fallbackCost =
+    engine === "ltx"
+      ? resolution === "512p"
+        ? 15
+        : 20
+      : durationSeconds === 8
+        ? 20
+        : durationSeconds === 6
+          ? 15
+          : 10;
+  const providerReady = activeEngineCaps?.is_configured ?? false;
   const disableSubmit =
     submitting ||
     isJobInFlight ||
@@ -440,14 +675,20 @@ export function VideoStudioPage() {
         </button>
       </div>
 
-      {activeCaps && !activeCaps.is_configured && (
+      {activeEngineCaps && !activeEngineCaps.is_configured && (
         <div className="flex items-start gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-200">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
           <div>
-            <p className="font-semibold">{activeCaps.provider_message}</p>
+            <p className="font-semibold">{activeEngineCaps.provider_message}</p>
             <p className="mt-1 text-amber-200/80">
               Ensure <code className="font-mono">HF_TOKEN</code>,{" "}
-              <code className="font-mono">{mode === "i2v" ? "HF_I2V_SPACE" : "HF_VIDEO_SPACE"}</code>
+              <code className="font-mono">
+                {engine === "ltx"
+                  ? "HF_LTX_VIDEO_SPACE"
+                  : mode === "i2v"
+                    ? "HF_I2V_SPACE"
+                    : "HF_VIDEO_SPACE"}
+              </code>
               {mode === "i2v" ? ", and Cloudflare vision safety credentials" : ""} are set in{" "}
               <code className="font-mono">backend/.env</code> and restart the backend server.
             </p>
@@ -470,10 +711,66 @@ export function VideoStudioPage() {
               {mode === "t2v" ? "Text-to-Video Controls" : "Image-to-Video Controls"}
             </h2>
             <span className="truncate rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-              {mode === "i2v"
-                ? i2vCapabilities?.model_id || "zerogpu-aoti/wan2-2-fp8da-aoti-faster"
-                : capabilities?.model_id || "Wan2.2 ZeroGPU"}
+              {activeEngineCaps?.model_id ||
+                (engine === "ltx"
+                  ? "Lightricks/LTX-2-3"
+                  : mode === "i2v"
+                    ? "zerogpu-aoti/wan2-2-fp8da-aoti-faster"
+                    : "Upsampler/wan-2-2-14b-text-to-video")}
             </span>
+          </div>
+
+          {/* Model Engine Switcher: Wan 2.2 (Silent) vs LTX-2.3 (With Audio + 720p) */}
+          <div className="space-y-1.5">
+            <span className="block text-xs font-medium text-zinc-300">Video Model &amp; Sound</span>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEngine("wan");
+                  setResolution("480p");
+                  setErrorMsg(null);
+                  setIdempotencyKey(generateIdempotencyKey());
+                }}
+                className={`rounded-xl border px-3 py-2.5 text-left text-xs transition ${
+                  engine === "wan"
+                    ? "border-indigo-500/70 bg-indigo-500/15 text-indigo-100 shadow-xs"
+                    : "border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                }`}
+              >
+                <span className="block font-semibold text-zinc-100">Wan 2.2 (Silent)</span>
+                <span className="mt-0.5 block text-[10px] text-zinc-400">
+                  4s/6s/8s @ 480p · 10–20 cr
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEngine("ltx");
+                  setDurationSeconds(4);
+                  setResolution((prev) =>
+                    prev === "512p" || prev === "720p" || prev === "1024p_upscaled"
+                      ? prev
+                      : "720p",
+                  );
+                  setErrorMsg(null);
+                  setIdempotencyKey(generateIdempotencyKey());
+                }}
+                className={`rounded-xl border px-3 py-2.5 text-left text-xs transition ${
+                  engine === "ltx"
+                    ? "border-indigo-500/70 bg-indigo-500/15 text-indigo-100 shadow-xs"
+                    : "border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-100">
+                  <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
+                  <span>LTX-2.3 (With Audio)</span>
+                </span>
+                <span className="mt-0.5 block text-[10px] text-zinc-400">
+                  4s · 512p/720p/1024p · 15–20 cr
+                </span>
+              </button>
+            </div>
           </div>
 
           {mode === "i2v" && (
@@ -502,7 +799,10 @@ export function VideoStudioPage() {
                     className="mx-auto max-h-48 w-full rounded-lg object-contain"
                   />
                   <p className="mt-1.5 truncate text-center text-[11px] text-zinc-400">
-                    {uploadFile.name} · {formatBytes(uploadFile.size)} (480p aspect auto-matched)
+                    {uploadFile.name} · {formatBytes(uploadFile.size)}{" "}
+                    {engine === "ltx"
+                      ? `(detected ~${detectedUploadRatio ?? "auto"} ratio · LTX Audio)`
+                      : "(480p aspect auto-matched)"}
                   </p>
                 </div>
               ) : (
@@ -543,116 +843,205 @@ export function VideoStudioPage() {
           )}
 
           <div>
-            <div className="mb-1.5 flex items-center justify-between">
-                  <label htmlFor="video-prompt" className="text-xs font-medium text-zinc-300">
-                    Prompt Input
-                  </label>
-                  <button
-                    type="button"
-                    disabled={analyzingPrompt || prompt.trim().length < 3}
-                    onClick={() => void handleAnalyzePrompt()}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 hover:text-indigo-300 disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    <Globe className="h-3 w-3" />
-                    <span>{analyzingPrompt ? "Checking..." : "Analyze language & safety"}</span>
-                  </button>
-                </div>
-                <textarea
-                  id="video-prompt"
-                  rows={4}
-                  value={prompt}
-                  maxLength={1500}
-                  onChange={(e) => {
-                    setPrompt(e.target.value);
-                    setAnalysis(null);
-                    setIdempotencyKey(generateIdempotencyKey());
-                  }}
-                  placeholder="Describe your scene and camera movement (English, Hindi, Hinglish supported)..."
-                  className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500/60 focus:outline-none"
-                />
-                <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-500">
-                  <span>Prompts are sent to the configured third-party AI inference providers</span>
-                  <span className="font-mono">{prompt.length} / 1500</span>
-                </div>
+            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="video-prompt" className="text-xs font-medium text-zinc-300">
+                Prompt Input
+              </label>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  disabled={analyzingPrompt || enhancingPrompt || prompt.trim().length < 3}
+                  onClick={() => void handleAnalyzePrompt()}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 hover:text-indigo-300 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Globe className="h-3 w-3" />
+                  <span>{analyzingPrompt ? "Checking..." : "Translate & check safety"}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={enhancingPrompt || analyzingPrompt || prompt.trim().length < 3}
+                  onClick={() => void handleEnhancePrompt()}
+                  className="inline-flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Wand2 className="h-3 w-3" />
+                  <span>{enhancingPrompt ? "Enhancing..." : "Enhance motion prompt (Optional)"}</span>
+                </button>
               </div>
+            </div>
+            <textarea
+              id="video-prompt"
+              rows={4}
+              value={prompt}
+              maxLength={1500}
+              onChange={(e) => {
+                setPrompt(e.target.value);
+                setAnalysis(null);
+                setEnhanceResult(null);
+                setEnhancedPreviewText("");
+                setUseEnhancedPrompt(false);
+                setIdempotencyKey(generateIdempotencyKey());
+              }}
+              placeholder="Describe your scene, actions, and camera movement (English, Hindi, Hinglish supported)..."
+              className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500/60 focus:outline-none"
+            />
+            <div className="mt-1 flex items-center justify-between text-[11px] text-zinc-500">
+              <span>Prompts are sent to the configured third-party AI inference providers</span>
+              <span className="font-mono">{prompt.length} / 1500</span>
+            </div>
+          </div>
 
-              {analysis && (
-                <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-zinc-400">
-                      Detected:{" "}
-                      <strong className="text-zinc-200">{analysis.detected_language_name}</strong>{" "}
-                      <code className="text-zinc-500">({analysis.detected_language})</code>
-                    </span>
-                    <span
-                      className={`font-medium ${
-                        analysis.is_safe ? "text-emerald-400" : "text-rose-400"
-                      }`}
-                    >
-                      {analysis.is_safe ? "Safe" : analysis.moderation_reason || "Blocked"}
-                    </span>
-                  </div>
-                  {analysis.was_translated && (
-                    <p className="text-[11px] text-zinc-400">
-                      Normalized English: <span className="text-zinc-200">{analysis.normalized_prompt}</span>
-                    </p>
-                  )}
+          {analysis && (
+            <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-zinc-400">
+                  Detected:{" "}
+                  <strong className="text-zinc-200">{analysis.detected_language_name}</strong>{" "}
+                  <code className="text-zinc-500">({analysis.detected_language})</code>
+                </span>
+                <span
+                  className={`font-medium ${
+                    analysis.is_safe ? "text-emerald-400" : "text-rose-400"
+                  }`}
+                >
+                  {analysis.is_safe ? "Safe" : analysis.moderation_reason || "Blocked"}
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-400">
+                Normalized English sent:{" "}
+                <span className="text-zinc-200">{analysis.normalized_prompt}</span>
+              </p>
+            </div>
+          )}
+
+          {enhanceResult && (
+            <div className="space-y-2.5 rounded-xl border border-indigo-500/30 bg-indigo-500/5 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-medium text-indigo-200">
+                  <Wand2 className="h-3.5 w-3.5 text-indigo-400" />
+                  <span>Enhanced Prompt Preview (Review before generating)</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEnhanceResult(null);
+                    setEnhancedPreviewText("");
+                    setUseEnhancedPrompt(false);
+                  }}
+                  className="text-[11px] text-zinc-400 hover:text-zinc-200"
+                >
+                  Close
+                </button>
+              </div>
+              {enhanceResult.was_translated && (
+                <p className="text-[11px] text-zinc-400">
+                  <strong className="text-zinc-300">Literal translation ({enhanceResult.detected_language}):</strong>{" "}
+                  {enhanceResult.normalized_prompt}
+                </p>
+              )}
+              {!enhanceResult.is_safe ? (
+                <p className="text-[11px] text-rose-300">
+                  Blocked by safety filter: {enhanceResult.moderation_reason || "Unsafe content"}
+                </p>
+              ) : (
+                <>
+                  <textarea
+                    rows={3}
+                    maxLength={1500}
+                    value={enhancedPreviewText}
+                    onChange={(e) => {
+                      setEnhancedPreviewText(e.target.value);
+                      setIdempotencyKey(generateIdempotencyKey());
+                    }}
+                    className="w-full rounded-lg border border-indigo-500/30 bg-zinc-950/90 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-400 focus:outline-none"
+                  />
+                  <label className="flex cursor-pointer items-center gap-2 text-[11px] text-zinc-200">
+                    <input
+                      type="checkbox"
+                      checked={useEnhancedPrompt}
+                      onChange={(e) => {
+                        setUseEnhancedPrompt(e.target.checked);
+                        setIdempotencyKey(generateIdempotencyKey());
+                      }}
+                      className="rounded border-zinc-700 bg-zinc-900 text-indigo-500"
+                    />
+                    <span>Send this enhanced prompt to the video model (your original stays saved too)</span>
+                  </label>
+                </>
+              )}
+            </div>
+          )}
+
+              {engine === "wan" && (
+                <div>
+                  <label
+                    htmlFor="video-negative-prompt"
+                    className="mb-1.5 block text-xs font-medium text-zinc-300"
+                  >
+                    Negative Prompt (Optional)
+                  </label>
+                  <input
+                    id="video-negative-prompt"
+                    type="text"
+                    maxLength={1000}
+                    value={negativePrompt}
+                    onChange={(e) => {
+                      setNegativePrompt(e.target.value);
+                      setIdempotencyKey(generateIdempotencyKey());
+                    }}
+                    placeholder="Optional artifacts to avoid (e.g. blurry, text watermark, jittery)"
+                    className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500/60 focus:outline-none"
+                  />
                 </div>
               )}
 
-              <div>
-                <label
-                  htmlFor="video-negative-prompt"
-                  className="mb-1.5 block text-xs font-medium text-zinc-300"
-                >
-                  Negative Prompt (Optional)
-                </label>
-                <input
-                  id="video-negative-prompt"
-                  type="text"
-                  maxLength={1000}
-                  value={negativePrompt}
-                  onChange={(e) => {
-                    setNegativePrompt(e.target.value);
-                    setIdempotencyKey(generateIdempotencyKey());
-                  }}
-                  placeholder="Optional artifacts to avoid (e.g. blurry, text watermark, jittery)"
-                  className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500/60 focus:outline-none"
-                />
-              </div>
-
-              {/* Duration Buttons (always visible) + Quality & Aspect Ratio */}
+              {/* Duration Buttons + Quality & Aspect Ratio */}
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
                   <span className="text-xs font-medium text-zinc-300">Duration</span>
-                  {loadingCaps && !activeCaps && (
+                  {loadingCaps && !activeEngineCaps && (
                     <span className="text-[11px] text-indigo-300">Loading options...</span>
                   )}
                 </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {(activeCaps?.supported_durations ?? [4]).map((d) => {
-                    const selected = durationSeconds === d;
-                    const cost = d === 4 ? 10 : d === 6 ? 15 : 20;
-                    return (
-                      <button
-                        key={d}
-                        type="button"
-                        onClick={() => {
-                          setDurationSeconds(d);
-                          setIdempotencyKey(generateIdempotencyKey());
-                        }}
-                        className={`rounded-xl border px-3 py-2 text-center text-xs font-medium transition ${
-                          selected
-                            ? "border-indigo-500/70 bg-indigo-500/15 text-indigo-100 shadow-xs"
-                            : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
-                        }`}
-                      >
-                        <span className="block font-semibold">{d} seconds</span>
-                        <span className="block text-[10px] text-zinc-400">{cost} credits</span>
-                      </button>
-                    );
-                  })}
-                </div>
+                {engine === "ltx" ? (
+                  <div className="grid grid-cols-1 gap-2">
+                    <div className="rounded-xl border border-indigo-500/70 bg-indigo-500/15 px-3 py-2 text-center text-xs font-medium text-indigo-100">
+                      <span className="block font-semibold">
+                        4 seconds · Native Synchronized Audio (24 fps)
+                      </span>
+                      <span className="block text-[10px] text-indigo-200/80">
+                        {resolution === "512p"
+                          ? `${activeLtxCaps?.credit_cost_by_resolution?.["512p"] ?? 15} credits`
+                          : `${activeLtxCaps?.credit_cost_by_resolution?.[resolution] ?? 20} credits`}{" "}
+                        · Switch to Wan 2.2 above for silent 6s or 8s videos
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-3 gap-2">
+                    {(activeWanCaps?.supported_durations ?? [4]).map((d) => {
+                      const selected = durationSeconds === d;
+                      const cost = d === 4 ? 10 : d === 6 ? 15 : 20;
+                      return (
+                        <button
+                          key={d}
+                          type="button"
+                          onClick={() => {
+                            setDurationSeconds(d);
+                            setIdempotencyKey(generateIdempotencyKey());
+                          }}
+                          className={`rounded-xl border px-3 py-2 text-center text-xs font-medium transition ${
+                            selected
+                              ? "border-indigo-500/70 bg-indigo-500/15 text-indigo-100 shadow-xs"
+                              : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+                          }`}
+                        >
+                          <span className="block font-semibold">{d} seconds</span>
+                          <span className="block text-[10px] text-zinc-400">{cost} credits</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               <div className="grid gap-3 sm:grid-cols-2">
@@ -669,22 +1058,84 @@ export function VideoStudioPage() {
                     }}
                     className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
                   >
-                    {(activeCaps?.supported_resolutions ?? ["480p"]).map((resOpt) => (
-                      <option key={resOpt} value={resOpt}>
-                        {resOpt}
-                      </option>
-                    ))}
+                    {engine === "ltx" ? (
+                      <>
+                        <option value="512p">
+                          480p / 512p (15 credits · Audio)
+                        </option>
+                        <option value="720p">
+                          720p (20 credits · Audio)
+                        </option>
+                        {canUse1024pUpscaled && (
+                          <option value="1024p_upscaled">
+                            1024p (Upscaled) (20 credits · Audio)
+                          </option>
+                        )}
+                      </>
+                    ) : (
+                      (activeWanCaps?.supported_resolutions ?? ["480p"]).map((resOpt) => (
+                        <option key={resOpt} value={resOpt}>
+                          {resOpt} (Silent)
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
 
                 <div>
-                  {mode === "i2v" ? (
+                  {engine === "ltx" ? (
+                    <>
+                      <label htmlFor="video-aspect" className="mb-1.5 block text-xs font-medium text-zinc-300">
+                        Aspect Ratio
+                      </label>
+                      {mode === "i2v" ? (
+                        <select
+                          id="video-aspect"
+                          value={i2vAspectRatio}
+                          onChange={(e) => {
+                            setI2VAspectRatio(e.target.value);
+                            setIdempotencyKey(generateIdempotencyKey());
+                          }}
+                          className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
+                        >
+                          <option value="auto">
+                            Auto from image{detectedUploadRatio ? ` (${detectedUploadRatio})` : ""}
+                          </option>
+                          {(activeLtxCaps?.supported_aspect_ratios ?? [...LTX_DEFAULT_RATIOS]).map(
+                            (r) => (
+                              <option key={r} value={r}>
+                                {r}
+                              </option>
+                            ),
+                          )}
+                        </select>
+                      ) : (
+                        <select
+                          id="video-aspect"
+                          value={aspectRatio}
+                          onChange={(e) => {
+                            setAspectRatio(e.target.value);
+                            setIdempotencyKey(generateIdempotencyKey());
+                          }}
+                          className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
+                        >
+                          {(activeLtxCaps?.supported_aspect_ratios ?? [...LTX_DEFAULT_RATIOS]).map(
+                            (r) => (
+                              <option key={r} value={r}>
+                                {r}
+                              </option>
+                            ),
+                          )}
+                        </select>
+                      )}
+                    </>
+                  ) : mode === "i2v" ? (
                     <>
                       <span className="mb-1.5 block text-xs font-medium text-zinc-300">
                         Aspect Ratio
                       </span>
                       <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-xs text-zinc-400">
-                        Auto from image
+                        Auto from image (16:9, 9:16, 1:1)
                       </div>
                     </>
                   ) : (
@@ -701,21 +1152,86 @@ export function VideoStudioPage() {
                         }}
                         className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
                       >
-                        {(capabilities?.supported_aspect_ratios ?? ["16:9", "9:16", "1:1"]).map((r) => (
-                          <option key={r} value={r}>
-                            {r}
-                          </option>
-                        ))}
+                        {(capabilities?.supported_aspect_ratios ?? [...WAN_DEFAULT_RATIOS]).map(
+                          (r) => (
+                            <option key={r} value={r}>
+                              {r}
+                            </option>
+                          ),
+                        )}
                       </select>
                     </>
                   )}
                 </div>
               </div>
 
+              {/* Steps & Prompt Guidance Settings (Wan 2.2 only) */}
+              {engine === "wan" && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label htmlFor="video-steps" className="mb-1.5 block text-xs font-medium text-zinc-300">
+                      Inference Steps
+                    </label>
+                    <select
+                      id="video-steps"
+                      value={steps}
+                      onChange={(e) => {
+                        setSteps(Number(e.target.value));
+                        setIdempotencyKey(generateIdempotencyKey());
+                      }}
+                      className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
+                    >
+                      <option value={4}>4 steps (Lightning Default · Fastest)</option>
+                      <option value={6}>6 steps (+50% ZeroGPU time)</option>
+                      {(activeWanCaps?.max_steps ?? 8) >= 8 && (
+                        <option value={8}>8 steps (Max Detail · 2x ZeroGPU time)</option>
+                      )}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label htmlFor="video-guidance" className="mb-1.5 block text-xs font-medium text-zinc-300">
+                      Prompt Guidance (CFG)
+                    </label>
+                    <select
+                      id="video-guidance"
+                      value={guidancePreset}
+                      onChange={(e) => {
+                        setGuidancePreset(e.target.value as "balanced" | "raw" | "strong");
+                        setIdempotencyKey(generateIdempotencyKey());
+                      }}
+                      className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
+                    >
+                      <option value="balanced">
+                        Balanced ({mode === "i2v" ? "CFG 1.0 / 3.0" : "CFG 1.0 / 2.0"} · Recommended)
+                      </option>
+                      <option value="raw">Lightning Raw (CFG 1.0 / 1.0 · Minimal CFG)</option>
+                      <option value="strong">Strict Prompt Follow (CFG 1.5 / 3.5)</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
               <p className="flex items-start gap-2 rounded-xl border border-zinc-800/80 bg-zinc-950/50 p-3 text-[11px] text-zinc-400">
                 <SlidersHorizontal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400" />
                 <span>
-                  {durationSeconds === 6 || durationSeconds === 8 ? (
+                  {engine === "ltx" ? (
+                    <>
+                      <strong>LTX-2.3</strong> outputs{" "}
+                      <strong>
+                        4s MP4 with synchronized audio
+                        {effectiveLtxRatio && LTX_PIXEL_MAP[resolution]?.[effectiveLtxRatio]
+                          ? ` (${LTX_PIXEL_MAP[resolution][effectiveLtxRatio]})`
+                          : ""}
+                      </strong>
+                      .{" "}
+                      {canUse1024pUpscaled
+                        ? resolution === "1024p_upscaled"
+                          ? "1024p (Upscaled) is capped at 1536×1024 (~75s ZeroGPU budget)."
+                          : "1024p (Upscaled) is available for this aspect ratio in the Quality menu."
+                        : "1024p (Upscaled) is hidden for this aspect ratio and unlocks on 1:1, 3:2, and 2:3."}
+                    </>
+                  ) : durationSeconds === 6 || durationSeconds === 8 ? (
                     <>
                       <strong>{durationSeconds}s @ 480p</strong> chains two real{" "}
                       {durationSeconds / 2}s clips (Clip 1 → exact last frame → Clip 2 →{" "}
@@ -725,7 +1241,7 @@ export function VideoStudioPage() {
                     </>
                   ) : (
                     <>
-                      Connected Space supports <strong>4s @ 480p</strong>{" "}
+                      Wan 2.2 supports <strong>4s @ 480p</strong>{" "}
                       {mode === "i2v" ? (
                         <>
                           matching your uploaded image&apos;s aspect ratio (~
@@ -733,22 +1249,18 @@ export function VideoStudioPage() {
                         </>
                       ) : (
                         <>
-                          in <strong>16:9, 9:16, 1:1</strong> (~
-                          {capabilities?.estimated_gpu_seconds ?? 40}s ZeroGPU per clip).
+                          in <strong>16:9, 9:16, 1:1, 4:3, 3:4</strong> (~
+                          {capabilities?.estimated_gpu_seconds ?? 40}s ZeroGPU per clip). Switch to{" "}
+                          <strong>LTX-2.3</strong> above for 720p &amp; audio.
                         </>
                       )}{" "}
-                      {activeCaps && !activeCaps.supported_durations.includes(6) ? (
+                      {activeWanCaps && !activeWanCaps.supported_durations.includes(6) ? (
                         <span className="text-amber-300">
                           6s &amp; 8s chaining is waiting for <code className="font-mono">imageio-ffmpeg</code>{" "}
                           (run <code className="font-mono">pip install -r requirements.txt</code> and restart
                           backend).
                         </span>
-                      ) : (
-                        <>
-                          6s and 8s use two-clip chaining; 720p is excluded because connected Spaces
-                          cap output at 480p.
-                        </>
-                      )}
+                      ) : null}
                     </>
                   )}
                 </span>
@@ -879,6 +1391,15 @@ export function VideoStudioPage() {
                       <span>{cancelling ? "Cancelling..." : "Cancel & Refund"}</span>
                     </button>
                   )}
+                {activeJob && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveJob(null)}
+                    className="inline-flex items-center gap-1 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-400 hover:text-zinc-200"
+                  >
+                    <span>Clear</span>
+                  </button>
+                )}
                 <span className="rounded-full border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200">
                   {activeJob ? activeJob.status_label : "Idle (no active job)"}
                 </span>
@@ -913,27 +1434,61 @@ export function VideoStudioPage() {
             </div>
 
             {activeJob && (
-              <div className="mt-4 space-y-1.5 border-t border-zinc-800/80 pt-3 text-xs">
+              <div className="mt-4 space-y-2 border-t border-zinc-800/80 pt-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-zinc-400">
-                  <span>
-                    Language:{" "}
-                    <strong className="text-zinc-200">
-                      {activeJob.detected_language || "—"}
-                    </strong>
-                  </span>
+                    <span className="text-zinc-400">
+                      Language:{" "}
+                      <strong className="text-zinc-200">
+                        {activeJob.detected_language || "—"}
+                      </strong>
+                      {Boolean(activeJob.settings_json?.used_prompt_enhancer) && (
+                        <span className="ml-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-medium text-indigo-300">
+                          Enhanced Prompt Sent
+                        </span>
+                      )}
+                      {Boolean(activeJob.settings_json?.supports_audio) && (
+                        <span className="ml-2 inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                          <Volume2 className="h-2.5 w-2.5" />
+                          <span>With Audio</span>
+                        </span>
+                      )}
+                    </span>
                   <span className="font-mono">
                     {activeJob.duration_ms != null
                       ? `Completed in ${(activeJob.duration_ms / 1000).toFixed(1)}s`
                       : "Job persists across browser refresh"}
                   </span>
                 </div>
-                {activeJob.normalized_prompt &&
-                  activeJob.normalized_prompt !== activeJob.original_prompt && (
-                    <p className="text-[11px] text-zinc-400">
-                      Normalized prompt:{" "}
-                      <span className="text-zinc-200">{activeJob.normalized_prompt}</span>
-                    </p>
-                  )}
+                <div className="space-y-1 rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-2.5 text-[11px]">
+                  <p className="text-zinc-400">
+                    <strong className="text-zinc-200">Original prompt:</strong>{" "}
+                    <span className="text-zinc-300">{activeJob.original_prompt}</span>
+                  </p>
+                  <p className="text-zinc-400">
+                    <strong className="text-zinc-200">Normalized prompt sent to model:</strong>{" "}
+                    <span className="text-indigo-200">
+                      {activeJob.normalized_prompt || activeJob.original_prompt}
+                    </span>
+                  </p>
+                  {typeof activeJob.settings_json?.literal_normalized_prompt === "string" &&
+                    activeJob.settings_json.literal_normalized_prompt !==
+                      (activeJob.normalized_prompt || activeJob.original_prompt) && (
+                      <p className="text-zinc-500">
+                        <strong>Literal translation:</strong>{" "}
+                        {activeJob.settings_json.literal_normalized_prompt}
+                      </p>
+                    )}
+                  <p className="font-mono text-[10px] text-zinc-500">
+                    Settings sent:{" "}
+                    {activeJob.settings_json?.engine === "ltx"
+                      ? `LTX-2.3 (Audio) · ${String(activeJob.settings_json?.duration_seconds ?? 4)}s · ${
+                          activeJob.settings_json?.resolution === "1024p_upscaled"
+                            ? "1024p (Upscaled)"
+                            : String(activeJob.settings_json?.resolution ?? "720p")
+                        } · ${String(activeJob.settings_json?.aspect_ratio ?? "16:9")}`
+                      : `Wan 2.2 · ${String(activeJob.settings_json?.duration_seconds ?? 4)}s · ${String(activeJob.settings_json?.resolution ?? "480p")} · ${String(activeJob.settings_json?.aspect_ratio ?? "16:9")} · ${String(activeJob.settings_json?.steps ?? 4)} steps · CFG ${String(activeJob.settings_json?.guidance_scale ?? 1.0)} / ${String(activeJob.settings_json?.guidance_scale_2 ?? 1.0)}`}
+                  </p>
+                </div>
                 {(activeJob.status === "failed" || activeJob.status === "cancelled") && (
                   <p className="text-rose-300">
                     {activeJob.error_message || "Generation did not complete."}{" "}
@@ -990,6 +1545,7 @@ export function VideoStudioPage() {
                     {activeJob.media.width}×{activeJob.media.height} ·{" "}
                     {activeJob.media.aspect_ratio} ·{" "}
                     {activeJob.media.duration_seconds ? `${activeJob.media.duration_seconds}s · ` : ""}
+                    {activeJob.settings_json?.supports_audio ? "With Audio · " : ""}
                     {formatBytes(activeJob.media.file_size_bytes)}
                   </span>
                   <div className="flex items-center gap-3">

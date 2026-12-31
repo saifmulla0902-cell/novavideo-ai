@@ -37,6 +37,29 @@ class ImageEditCapabilitiesResponse(BaseModel):
     storage_cap_bytes: int
 
 
+class VideoEngineCapabilitiesOut(BaseModel):
+    engine: Literal["wan", "ltx"]
+    display_name: str
+    provider_name: str
+    model_id: str
+    is_configured: bool
+    provider_message: str
+    supported_durations: list[int]
+    supported_resolutions: list[str]
+    resolution_labels: dict[str, str] = {}
+    supported_aspect_ratios: list[str]
+    aspect_ratios_by_resolution: dict[str, list[str]] | None = None
+    supports_image_to_video: bool
+    supports_negative_prompt: bool
+    supports_audio: bool = False
+    supports_steps: bool = True
+    supports_guidance: bool = True
+    max_prompt_length: int
+    estimated_gpu_seconds: int
+    gpu_seconds_by_resolution: dict[str, int] = {}
+    credit_cost_by_resolution: dict[str, int] = {}
+
+
 class VideoCapabilitiesResponse(BaseModel):
     provider_name: str
     model_id: str
@@ -53,8 +76,13 @@ class VideoCapabilitiesResponse(BaseModel):
     daily_video_limit: int
     hf_gpu_seconds_used: int = 0
     hf_gpu_seconds_limit: int = 300
+    default_steps: int = 4
+    max_steps: int = 8
+    default_guidance_scale: float = 1.0
+    default_guidance_scale_2: float = 2.0
     storage_used_bytes: int
     storage_cap_bytes: int
+    ltx: VideoEngineCapabilitiesOut | None = None
 
 
 class VideoI2VCapabilitiesResponse(BaseModel):
@@ -75,10 +103,15 @@ class VideoI2VCapabilitiesResponse(BaseModel):
     daily_video_limit: int
     hf_gpu_seconds_used: int
     hf_gpu_seconds_limit: int
+    default_steps: int = 4
+    max_steps: int = 8
+    default_guidance_scale: float = 1.0
+    default_guidance_scale_2: float = 3.0
     cf_neurons_used: int
     cf_neurons_limit: int
     storage_used_bytes: int
     storage_cap_bytes: int
+    ltx: VideoEngineCapabilitiesOut | None = None
 
 
 class ImageGenerationRequest(BaseModel):
@@ -91,10 +124,15 @@ class ImageGenerationRequest(BaseModel):
 
 class VideoGenerationRequest(BaseModel):
     prompt: str = Field(min_length=3, max_length=1500)
+    enhanced_prompt: str | None = Field(default=None, max_length=1500)
     negative_prompt: str | None = Field(default=None, max_length=1000)
+    engine: Literal["wan", "ltx"] = "wan"
     duration_seconds: int = 4
     resolution: str = "480p"
     aspect_ratio: str = "16:9"
+    steps: int = Field(default=4, ge=4, le=8)
+    guidance_scale: float = Field(default=1.0, ge=1.0, le=5.0)
+    guidance_scale_2: float | None = Field(default=None, ge=1.0, le=5.0)
     project_id: uuid.UUID | None = None
 
 

@@ -112,7 +112,7 @@ class FakeImageEditProvider(ImageProvider):
             provider_name=self.provider_name,
             model_id="@cf/black-forest-labs/flux-2-klein-4b",
             vision_safety_model="@cf/meta/llama-3.2-11b-vision-instruct",
-            supported_aspect_ratios=("1:1", "4:3", "3:4", "16:9", "9:16"),
+            supported_aspect_ratios=("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"),
             supported_input_mime_types=("image/png", "image/jpeg", "image/webp"),
             max_input_bytes=10_485_760,
             max_input_dimension=504,
@@ -337,10 +337,16 @@ def test_cloudflare_flux2_klein_multipart_and_vision_license_parsing() -> None:
                 },
             )
         if "flux-2-klein-4b" in url:
+            import re
+
             seen_multipart["content_type"] = request.headers.get("content-type", "")
             seen_multipart["raw"] = request.content
+            w_match = re.search(rb'name="width"\r\n\r\n(\d+)', request.content)
+            h_match = re.search(rb'name="height"\r\n\r\n(\d+)', request.content)
+            resp_w = int(w_match.group(1)) if w_match else 1024
+            resp_h = int(h_match.group(1)) if h_match else 768
             out_b64 = (
-                __import__("base64").b64encode(make_pil_png(1024, 768)).decode("ascii")
+                __import__("base64").b64encode(make_pil_png(resp_w, resp_h)).decode("ascii")
             )
             return httpx.Response(200, json={"success": True, "result": {"image": out_b64}})
         raise AssertionError(f"Unexpected URL {url}")
@@ -375,6 +381,39 @@ def test_cloudflare_flux2_klein_multipart_and_vision_license_parsing() -> None:
     assert b"input_image_0" in seen_multipart["raw"]
     assert result.width == 1024 and result.height == 768
     assert result.model_name == "@cf/black-forest-labs/flux-2-klein-4b"
+    assert provider.edit_capabilities().supported_aspect_ratios == (
+        "1:1",
+        "16:9",
+        "9:16",
+        "4:3",
+        "3:4",
+        "3:2",
+        "2:3",
+    )
+
+    res_3_2 = provider.edit_image(
+        ImageEditInput(
+            original_prompt="Warm film grain",
+            normalized_prompt="Warm film grain",
+            input_image_bytes=make_pil_png(256, 256),
+            aspect_ratio="3:2",
+            width=1152,
+            height=768,
+        )
+    )
+    assert res_3_2.width == 1152 and res_3_2.height == 768
+
+    res_2_3 = provider.edit_image(
+        ImageEditInput(
+            original_prompt="Warm film grain",
+            normalized_prompt="Warm film grain",
+            input_image_bytes=make_pil_png(256, 256),
+            aspect_ratio="2:3",
+            width=768,
+            height=1152,
+        )
+    )
+    assert res_2_3.width == 768 and res_2_3.height == 1152
 
 
 def test_upload_validation_rights_and_fail_closed_safety_charge_zero_credits(i2i_ctx) -> None:
@@ -461,6 +500,18 @@ def test_edit_success_cloud_save_idempotency_refund_and_neuron_limit(i2i_ctx) ->
     _, token = _sync_user(client, "editor@example.com")
     headers = {"Authorization": f"Bearer {token}"}
     oversized_source = make_pil_png(1024, 1024)
+
+    edit_caps = client.get("/api/v1/generations/image-edit/capabilities", headers=headers)
+    assert edit_caps.status_code == 200
+    assert edit_caps.json()["supported_aspect_ratios"] == [
+        "1:1",
+        "16:9",
+        "9:16",
+        "4:3",
+        "3:4",
+        "3:2",
+        "2:3",
+    ]
 
     # 1. Successful Hinglish image edit (5 credits), normalized below 512px before FLUX.2 klein
     ok_res = client.post(
@@ -554,3 +605,48 @@ def test_edit_success_cloud_save_idempotency_refund_and_neuron_limit(i2i_ctx) ->
     assert blocked_by_neurons.status_code == 429
     assert blocked_by_neurons.json()["detail"] == QUOTA_EXCEEDED_MESSAGE
     assert client.get("/api/v1/credits/balance", headers=headers).json()["image"]["balance"] == 15
+
+
+def test_image_edit_supports_3_2_2_3_and_tracks_1_1_neurons(i2i_ctx) -> None:
+    client, SessionLocal, _, _ = i2i_ctx
+    _, token = _sync_user(client, "edit-ratios@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    src = make_pil_png(500, 500)
+
+    r32 = client.post(
+        "/api/v1/generations/image-edit",
+        headers={**headers, "Idempotency-Key": "edit-3-2"},
+        files={"image": ("src.png", src, "image/png")},
+        data={"prompt": "Golden evening light", "aspect_ratio": "3:2", "confirm_image_rights": "true"},
+    )
+    assert r32.status_code == 202
+    j32 = client.get(f"/api/v1/generations/{r32.json()['job']['id']}/status", headers=headers).json()["job"]
+    assert j32["status"] == "completed"
+    assert j32["media"]["width"] == 1152 and j32["media"]["height"] == 768
+
+    r23 = client.post(
+        "/api/v1/generations/image-edit",
+        headers={**headers, "Idempotency-Key": "edit-2-3"},
+        files={"image": ("src.png", src, "image/png")},
+        data={"prompt": "Golden evening light", "aspect_ratio": "2:3", "confirm_image_rights": "true"},
+    )
+    assert r23.status_code == 202
+    j23 = client.get(f"/api/v1/generations/{r23.json()['job']['id']}/status", headers=headers).json()["job"]
+    assert j23["status"] == "completed"
+    assert j23["media"]["width"] == 768 and j23["media"]["height"] == 1152
+
+    r11 = client.post(
+        "/api/v1/generations/image-edit",
+        headers={**headers, "Idempotency-Key": "edit-1-1"},
+        files={"image": ("src.png", src, "image/png")},
+        data={"prompt": "Golden evening light", "aspect_ratio": "1:1", "confirm_image_rights": "true"},
+    )
+    assert r11.status_code == 202
+    j11 = client.get(f"/api/v1/generations/{r11.json()['job']['id']}/status", headers=headers).json()["job"]
+    assert j11["status"] == "completed"
+    assert j11["media"]["width"] == 1024 and j11["media"]["height"] == 1024
+
+    with SessionLocal() as db:
+        _, breakdown = get_cf_neuron_usage(db)
+        assert breakdown.get("image_to_image_edit", 0) == 126 * 2
+        assert breakdown.get("image_to_image_edit_square", 0) == 131

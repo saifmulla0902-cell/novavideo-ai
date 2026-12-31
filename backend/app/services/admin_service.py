@@ -39,6 +39,7 @@ from app.services.credit_service import (
     _count_daily_generations,
     _dialect_write_guard,
     _get_daily_limit,
+    ensure_missing_default_pricing,
     get_cf_neuron_limit,
     get_cf_neuron_usage,
     get_hf_gpu_seconds_limit,
@@ -160,7 +161,8 @@ def get_admin_overview(
                 else ("Ready (Idle)" if vid_configured else "Unconfigured")
             ),
             detail=(
-                f"ZeroGPU queue worker concurrency=1 (~{vid_caps.estimated_gpu_seconds}s GPU per 4s 480p clip)."
+                f"ZeroGPU queue worker concurrency=1 across Wan 2.2 (T2V/I2V 480p, 6s/8s) "
+                f"& LTX-2.3 (4s Audio, 512p/720p/1024p Upscaled) sharing {daily_hf_gpu_seconds_limit}s/day budget."
                 if vid_configured
                 else "Missing HF_TOKEN or HF_VIDEO_SPACE."
             ),
@@ -417,6 +419,7 @@ def adjust_user_credits(
 
 def get_admin_settings(db: Session) -> AdminSettingsResponse:
     """Return all pricing rows (active + inactive) and system limits."""
+    ensure_missing_default_pricing(db)
     rows = list(
         db.scalars(
             select(PricingSetting).order_by(

@@ -1,7 +1,7 @@
 import uuid
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.auth import WalletOut
 from app.schemas.common import UTCDatetime
@@ -63,9 +63,12 @@ class PricingListResponse(BaseModel):
 class QuoteRequest(BaseModel):
     media_type: Literal["image", "video"]
     quality: Literal["standard", "high_quality", "standard_editing"] | None = None
+    aspect_ratio: str | None = None
     duration_seconds: Literal[4, 6, 8] | None = None
-    resolution: Literal["480p", "720p"] | None = None
+    resolution: Literal["480p", "512p", "720p", "1024p_upscaled"] | None = None
+    engine: Literal["wan", "ltx"] = "wan"
     job_type: Literal["text_to_video", "image_to_video"] | None = None
+    steps: int | None = Field(default=None, ge=4, le=8)
 
 
 class QuoteResponse(BaseModel):

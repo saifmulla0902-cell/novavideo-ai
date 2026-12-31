@@ -82,9 +82,28 @@ class FakeImageProvider(ImageProvider):
         return ImageCapabilities(
             provider_name=self.provider_name,
             model_id=self.model_id,
-            supported_aspect_ratios=("1:1",),
+            supported_aspect_ratios=("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"),
             supported_qualities=("standard", "high_quality"),
             supports_negative_prompt=False,
+            max_prompt_length=2048,
+        )
+
+    def edit_capabilities(self):
+        from app.providers.base import (
+            FLUX2_KLEIN_MAX_INPUT_EDGE,
+            MAX_UPLOAD_IMAGE_BYTES,
+            SUPPORTED_UPLOAD_IMAGE_MIME_TYPES,
+            ImageEditCapabilities,
+        )
+
+        return ImageEditCapabilities(
+            provider_name=self.provider_name,
+            model_id="@cf/black-forest-labs/flux-2-klein-4b",
+            vision_safety_model="@cf/meta/llama-3.2-11b-vision-instruct",
+            supported_aspect_ratios=("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"),
+            supported_input_mime_types=SUPPORTED_UPLOAD_IMAGE_MIME_TYPES,
+            max_input_bytes=MAX_UPLOAD_IMAGE_BYTES,
+            max_input_dimension=FLUX2_KLEIN_MAX_INPUT_EDGE,
             max_prompt_length=2048,
         )
 
@@ -115,17 +134,25 @@ class FakeImageProvider(ImageProvider):
         if self.fail_mode == "error":
             raise ProviderExecutionError("Simulated provider execution error")
 
-        raw = make_valid_png_bytes(1024, 1024)
+        from app.providers.cloudflare import FLUX2_KLEIN_DIMENSIONS
+
+        target_w, target_h = FLUX2_KLEIN_DIMENSIONS.get(request.aspect_ratio, (1024, 1024))
+        raw = make_valid_png_bytes(target_w, target_h)
         mime_type, ext, width, height = inspect_image_bytes(raw)
+        model_name = (
+            "@cf/black-forest-labs/flux-2-klein-4b"
+            if request.aspect_ratio != "1:1"
+            else self.model_id
+        )
         return ImageGenerationOutput(
             image_bytes=raw,
             mime_type=mime_type,
             file_extension=ext,
             width=width,
             height=height,
-            aspect_ratio="1:1",
+            aspect_ratio=request.aspect_ratio,
             provider_name=self.provider_name,
-            model_name=self.model_id,
+            model_name=model_name,
         )
 
 
@@ -313,9 +340,19 @@ def test_unsupported_aspect_ratio_rejected_without_charging(phase5_ctx) -> None:
             "Authorization": f"Bearer {token}",
             "Idempotency-Key": "ratio-1",
         },
-        json={"prompt": "A clean futuristic bridge", "quality": "standard", "aspect_ratio": "16:9"},
+        json={"prompt": "A clean futuristic bridge", "quality": "standard", "aspect_ratio": "21:9"},
     )
     assert resp.status_code == 422
+
+    hq_non_square = client.post(
+        "/api/v1/generations/image",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Idempotency-Key": "ratio-2",
+        },
+        json={"prompt": "A clean futuristic bridge", "quality": "high_quality", "aspect_ratio": "16:9"},
+    )
+    assert hq_non_square.status_code == 422
 
     bal = client.get("/api/v1/credits/balance", headers={"Authorization": f"Bearer {token}"})
     assert bal.json()["image"]["balance"] == 20
@@ -656,3 +693,146 @@ def test_startup_interrupted_job_recovery_refunds_once(phase5_ctx) -> None:
 
     bal = client.get("/api/v1/credits/balance", headers={"Authorization": f"Bearer {token}"})
     assert bal.json()["image"]["balance"] == 20
+
+
+def test_non_square_t2i_routes_via_flux2_klein_multipart_and_tracks_neurons(phase5_ctx) -> None:
+    import base64
+    import re
+    import httpx
+    import pytest
+    from app.core.config import Settings
+    from app.providers.base import ImageGenerationInput, ProviderExecutionError
+    from app.providers.cloudflare import CloudflareImageProvider, FLUX2_KLEIN_DIMENSIONS
+    from app.services.credit_service import get_cf_neuron_usage
+
+    captured: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        raw = request.content
+        content_type = request.headers.get("content-type", "")
+        captured.append({"url": url, "content_type": content_type, "raw": raw})
+        if "flux-1-schnell" in url:
+            out_b64 = base64.b64encode(make_valid_png_bytes(1024, 1024)).decode("ascii")
+            return httpx.Response(200, json={"success": True, "result": {"image": out_b64}})
+        if "flux-2-klein-4b" in url:
+            w_match = re.search(rb'name="width"\r\n\r\n(\d+)', raw)
+            h_match = re.search(rb'name="height"\r\n\r\n(\d+)', raw)
+            resp_w = int(w_match.group(1)) if w_match else 1280
+            resp_h = int(h_match.group(1)) if h_match else 720
+            out_b64 = base64.b64encode(make_valid_png_bytes(resp_w, resp_h)).decode("ascii")
+            return httpx.Response(200, json={"success": True, "result": {"image": out_b64}})
+        raise AssertionError(f"Unexpected URL {url}")
+
+    provider = CloudflareImageProvider(
+        Settings(_env_file=None, CLOUDFLARE_ACCOUNT_ID="acct", CLOUDFLARE_API_TOKEN="tok"),
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert provider.capabilities().supported_aspect_ratios == (
+        "1:1",
+        "16:9",
+        "9:16",
+        "4:3",
+        "3:4",
+        "3:2",
+        "2:3",
+    )
+
+    for ratio in ("16:9", "9:16", "4:3", "3:4", "3:2", "2:3"):
+        expected_w, expected_h = FLUX2_KLEIN_DIMENSIONS[ratio]
+        out = provider.generate_image(
+            ImageGenerationInput(
+                original_prompt="Neon mountain skyline",
+                normalized_prompt="Neon mountain skyline",
+                quality="standard",
+                aspect_ratio=ratio,
+            )
+        )
+        last = captured[-1]
+        assert "flux-2-klein-4b" in str(last["url"])
+        assert "multipart/form-data" in str(last["content_type"])
+        raw_body = last["raw"]
+        assert isinstance(raw_body, (bytes, bytearray))
+        assert b"input_image_0" not in raw_body
+        assert f"{expected_w}".encode("ascii") in raw_body
+        assert f"{expected_h}".encode("ascii") in raw_body
+        assert out.width == expected_w
+        assert out.height == expected_h
+        assert out.aspect_ratio == ratio
+        assert out.model_name == "@cf/black-forest-labs/flux-2-klein-4b"
+
+    # 1:1 continues using FLUX.1 schnell JSON endpoint
+    sq = provider.generate_image(
+        ImageGenerationInput(
+            original_prompt="Neon mountain skyline",
+            normalized_prompt="Neon mountain skyline",
+            quality="standard",
+            aspect_ratio="1:1",
+        )
+    )
+    assert "flux-1-schnell" in str(captured[-1]["url"])
+    assert "application/json" in str(captured[-1]["content_type"])
+    assert sq.width == 1024 and sq.height == 1024
+
+    # high_quality rejected cleanly for non-1:1 ratios
+    with pytest.raises(ProviderExecutionError):
+        provider.generate_image(
+            ImageGenerationInput(
+                original_prompt="Neon mountain skyline",
+                normalized_prompt="Neon mountain skyline",
+                quality="high_quality",
+                aspect_ratio="16:9",
+            )
+        )
+
+    # End-to-end API route + quote + neuron ledger for 16:9 T2I
+    client, SessionLocal, fake_provider, _, _ = phase5_ctx
+    _, token = _sync_user(client, "wide-t2i@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    caps = client.get("/api/v1/generations/image/capabilities", headers=headers)
+    assert caps.status_code == 200
+    assert caps.json()["supported_aspect_ratios"] == [
+        "1:1",
+        "16:9",
+        "9:16",
+        "4:3",
+        "3:4",
+        "3:2",
+        "2:3",
+    ]
+
+    quote = client.post(
+        "/api/v1/generations/quote",
+        headers=headers,
+        json={"media_type": "image", "quality": "standard", "aspect_ratio": "16:9"},
+    )
+    assert quote.status_code == 200
+    assert quote.json()["credit_cost"] == 5
+    assert quote.json()["balance_after"] == 15
+
+    resp = client.post(
+        "/api/v1/generations/image",
+        headers={**headers, "Idempotency-Key": "t2i-16-9"},
+        json={"prompt": "Wide sunset valley road", "quality": "standard", "aspect_ratio": "16:9"},
+    )
+    assert resp.status_code == 202
+    assert resp.json()["remaining_balance"] == 15
+
+    job_id = resp.json()["job"]["id"]
+    status_res = client.get(f"/api/v1/generations/{job_id}/status", headers=headers)
+    assert status_res.status_code == 200
+    job = status_res.json()["job"]
+    assert job["status"] == "completed"
+    assert job["model_name"] == "@cf/black-forest-labs/flux-2-klein-4b"
+    assert job["credit_cost"] == 5
+    assert job["media"] is not None
+    assert job["media"]["width"] == 1280 and job["media"]["height"] == 720
+    assert job["media"]["aspect_ratio"] == "16:9"
+    assert fake_provider.generated_calls[-1].aspect_ratio == "16:9"
+    assert fake_provider.generated_calls[-1].quality == "standard"
+
+    with SessionLocal() as db:
+        used, breakdown = get_cf_neuron_usage(db)
+        assert breakdown.get("text_to_image_klein", 0) == 105
+        assert used >= 105

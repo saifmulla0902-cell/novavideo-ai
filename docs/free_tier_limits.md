@@ -26,18 +26,19 @@ All limits below were verified from official provider documentation before imple
 - **Daily Allocation:** **10,000 Neurons/day**, resetting daily at **00:00 UTC**.
 - **Behavior When Exhausted:** On the Workers Free plan, requests fail cleanly once 10,000 daily Neurons are consumed (no overage charges). NovaVideo AI surfaces: `"Today's free GPU quota is finished. Please try again later."`
 - **Model Specs & Costs Verified:**
-  - **`@cf/black-forest-labs/flux-1-schnell`** (Phase 5 MVP Text-to-Image):
-    - Cost: **4.80 Neurons** per 512×512 tile + **9.60 Neurons** per step.
+  - **`@cf/black-forest-labs/flux-1-schnell`** (`1:1` Text-to-Image):
+    - Cost: **4.80 Neurons** per 512×512 tile + **9.60 Neurons** per step (~**58 Neurons** at `standard` 4 steps / **3 credits**; ~**96 Neurons** at `high_quality` 8 steps / **5 credits**).
     - Supported params on Workers AI: `prompt` (1–2048 chars), `steps` (max 8), `seed` (optional).
-    - **Important constraint:** Workers AI `flux-1-schnell` does **not** process `width`, `height`, `guidance`, or `negativePrompt` parameters (those are ignored by the binding). Therefore, MVP UI using `flux-1-schnell` must NOT expose unsupported custom resolution/aspect-ratio controls unless routed to a model that supports them.
-  - **`@cf/black-forest-labs/flux-2-klein-4b`** (Feature 1 Image-to-Image editing — `image_standard_editing` = 5 credits):
-    - Cost: **104.20 Neurons** per first MP output (minimum 1 MP / 1024×1024) + **21.48 Neurons** per input image MP (~**126 Neurons** per edit call).
-    - Input format: `multipart/form-data`, fixed **4 steps** (not adjustable), `input_image_0` strictly **< 512×512 px** (backend validates type/size ≤ 10 MB via Pillow, strips EXIF, and scales below 512px cleanly).
-    - Output aspect ratios supported (`~1 MP` free-tier safe targets): `1:1` (1024×1024), `4:3` (1024×768), `3:4` (768×1024), `16:9` (1280×720), `9:16` (720×1280).
+    - **Important constraint:** Workers AI `flux-1-schnell` does **not** process `width`, `height`, `guidance`, or `negativePrompt` parameters (`1:1` only). Therefore, non-`1:1` Text-to-Image ratios automatically route to `flux-2-klein-4b` (`standard` quality, fixed 4 steps, **5 credits**).
+  - **`@cf/black-forest-labs/flux-2-klein-4b`** (Non-`1:1` Text-to-Image + Image-to-Image editing — `5 credits`):
+    - Cost (Text-to-Image, no input image): **104.20 Neurons** per first MP output (1 MP minimum -> ~**105 Neurons** per `<= 1 MP` output).
+    - Cost (Image-to-Image editing): **104.20 Neurons/MP** output + **21.48 Neurons/MP** input image (~**126 Neurons** rectangular / ~**131 Neurons** `1:1` `1024×1024`).
+    - Input format: `multipart/form-data`, fixed **4 steps** (not adjustable); for editing, `input_image_0` strictly **< 512×512 px** (backend validates type/size ≤ 10 MB via Pillow, strips EXIF, and scales below 512px cleanly).
+    - Output aspect ratios supported (`<= 1 MP` free-tier safe targets): `1:1` (1024×1024), `16:9` (1280×720), `9:16` (720×1280), `4:3` (1024×768), `3:4` (768×1024), `3:2` (1152×768), `2:3` (768×1152).
   - **Content Moderation, Vision Safety & Prompt Normalization on Workers AI (sharing the 10,000 Neurons/day pool):**
     - `@cf/meta/llama-3.2-11b-vision-instruct` (uploaded image fail-closed safety inspection & real-person check): ~4,410 Neurons / 1M input tokens, ~61,493 Neurons / 1M output tokens (~16 Neurons per inspection). **Requires one-time Meta license acceptance (`{"prompt": "agree"}`).**
     - `@cf/meta/llama-guard-3-8b` (prompt & combined context safety classification): ~44,003 Neurons / 1M input tokens, ~2,730 Neurons / 1M output tokens (~10 Neurons per check).
-    - `@cf/meta/llama-3.1-8b-instruct-fast` (multilingual detection & normalization to English + real-person context review): ~4,119 Neurons / 1M input tokens and ~34,868 Neurons / 1M output tokens (~8 Neurons per non-ASCII/mixed-language call).
+    - `@cf/meta/llama-3.1-8b-instruct-fast` (multilingual detection & normalization to English, optional video motion prompt enhancement, and real-person context review): ~4,119 Neurons / 1M input tokens and ~34,868 Neurons / 1M output tokens (~8 Neurons per translation call, ~10 Neurons per optional prompt enhancement).
     - **App-Wide Cloudflare Neuron Guardrail:** Tracked in `system_settings` (`daily_cf_neurons_usage` / `daily_cf_neuron_limit` = **9,500 Neurons/day** default, resetting at `00:00 UTC`), counting translation, text safety, vision safety (even when blocked), and image generation/editing calls.
 
 ---
@@ -53,11 +54,20 @@ All limits below were verified from official provider documentation before imple
   - Model: `Wan-AI/Wan2.2-T2V-A14B-Diffusers` + 4-step Lightning LoRA + FP8 + AoTI compilation (`hw=zero-a10g`).
   - Endpoint: `/generate_video` (returns MP4 at 16 fps + seed).
   - Supported settings verified from live `app.py` & `gradio_client.view_api()`:
-    - Duration: max `5.0s` (8–80 frames @ 16 fps) -> NovaVideo AI exposes **`4 seconds`** (`65` frames) and disables unsupported `6s`/`8s`.
-    - Resolution: **`480p` only** (`832×480` for `16:9`, `480×832` for `9:16`, `640×640` for `1:1`); `720p` is unsupported on this Space.
+    - Duration: max `5.0s` (8–80 frames @ 16 fps) -> NovaVideo AI exposes **`4 seconds`** (`65` frames) and disables unsupported `6s`/`8s` (unless chained).
+    - Resolution: **`480p` only** (`832×480` for `16:9`, `480×832` for `9:16`, `640×640` for `1:1`, `768×576` for `4:3`, `576×768` for `3:4`); `720p` is unsupported on this Space.
     - Negative prompt: Supported.
   - **Estimated ZeroGPU Consumption per Video:** `@spaces.GPU(duration=get_duration)` reserves **~39–40 seconds** per `4s` `480p` video at 4 steps (~7 videos max per 300s free daily quota).
   - **Actual Observed End-to-End Test Timing (Phase 6 Live Run):** Job `98a8a976-92cf-449b-9c79-6cb595e1d6f7` (`4s`, `480p`, `16:9` `832×480` on `Upsampler/wan-2-2-14b-text-to-video`) completed end-to-end (including ZeroGPU queue wait + inference + private Supabase MP4 upload) in **`62.68s` (`62,676 ms`)** with MP4 size **`334,949 bytes`** (`~327 KB`).
+- **Verified Live Synchronized-Audio Space (`Lightricks/LTX-2-3`, T2V + I2V `4s`):**
+  - Model: `Lightricks/LTX-2.3` Distilled 2-Stage Pipeline (`ltx-2.3-spatial-upscaler-x2-1.1`, `hw=zero-a10g`, `24 fps` native synchronized audio).
+  - License: **LTX-2 Community License Agreement** (free for personal/portfolio and commercial revenue < \$10M USD/yr).
+  - Endpoint: `/generate_video` (`input_image` optional, `prompt`, `duration`, `enhance_prompt=False`, `seed`, `randomize_seed`, `height`, `width` on `/64` grid).
+  - Supported `4s` Tiers & Credit Pricing:
+    - **`480p / 512p (Audio)` (`15 credits`, `~45s` ZeroGPU est.):** `16:9` (`896×512`), `9:16` (`512×896`), `1:1` (`512×512`), `4:3` (`768×576`), `3:4` (`576×768`), `3:2` (`768×512`), `2:3` (`512×768`).
+    - **`720p (Audio)` (`20 credits`, `~60s` ZeroGPU est.):** `16:9` (`1280×704`), `9:16` (`704×1280`), `1:1` (`768×768`), `4:3` (`1024×768`), `3:4` (`768×1024`), `3:2` (`1152×768`), `2:3` (`768×1152`).
+    - **`1024p (Upscaled)` (`20 credits`, `~75s` ZeroGPU cap):** Only ratios fitting within Space's tested `<= 1536×1024` (`1.57 MP`, `75s`) budget: `1:1` (`1024×1024`), `3:2` (`1536×1024`), `2:3` (`1024×1536`). Hidden & rejected (`422`) for `16:9`, `9:16`, `4:3`, `3:4`.
+  - **Shared Daily ZeroGPU Budget:** Wan T2V, Wan I2V, and LTX-2.3 share ONE `daily_hf_gpu_seconds_limit` (`300s/day` default) and ONE `_VIDEO_PROVIDER_LOCK` (`concurrency=1`). Within 300s/day: ~5× `720p` or ~4× `1024p (Upscaled)` or ~6× `512p` LTX videos/day (subject to `daily_video_generation_limit = 5`).
 - **Verified Live Image-to-Video Space (`zerogpu-aoti/wan2-2-fp8da-aoti-faster`, compatible with `Upsampler/wan-2-2-14b-image-to-video`):**
   - Model: `Wan-AI/Wan2.2-I2V-A14B` + 4-step Lightning LoRA + FP8 AoTI (`hw=zero-a10g`).
   - Endpoint: `/generate_video` (`input_image`, `prompt`, `steps=4`, `negative_prompt`, `duration_seconds`, `guidance_scale`, `guidance_scale_2`, `seed`, `randomize_seed`; optional `end_image=None` when exposed by the Space).

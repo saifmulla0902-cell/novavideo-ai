@@ -95,6 +95,26 @@
 - [ ] Install updated `requirements.txt` (`imageio-ffmpeg`), run `pytest -v`, and run `npm run build`
 - [ ] Verify 1 real `6s` (or `8s`) chained video generation end-to-end and get user approval before Phase 9
 
+## Post-Phase 8 Fix 1: Image Aspect Ratios (`1:1`, `16:9`, `9:16`, `4:3`, `3:4`, `3:2`, `2:3`)
+- [x] Verify official Cloudflare Workers AI parameter & pricing docs (`flux-1-schnell` `1:1` only vs `flux-2-klein-4b` `multipart/form-data` `width`/`height` at `104.20 Neurons/MP`, `~105 Neurons` T2I / `~126–131 Neurons` editing) and get user approval
+- [x] Expand `FLUX2_KLEIN_DIMENSIONS` and capabilities to all 7 ratios (`1:1`, `16:9`, `9:16`, `4:3`, `3:4`, `3:2`, `2:3`) across Text-to-Image and Image Editing, routing non-`1:1` T2I via `flux-2-klein-4b` (`5 credits`) and enforcing `standard` quality cleanly
+- [x] Update `QuoteRequest`, neuron accounting (`text_to_image_klein: 105`, `image_to_image_edit_square: 131`), and `ImageStudioPage.tsx` aspect-ratio controls, quality auto-lock, and dynamic neuron guidance
+- [x] User confirmed Image Studio 7 ratios work and full `pytest -v` (`59 passed, 1 skipped`) + `npm run build` (`2.80s`) passed
+
+## Post-Phase 8 Fix 2: Video Prompt Following, Motion Enhancer & Model Settings
+- [x] Diagnose prompt distortion (`llama-3.1-8b-instruct-fast` Hinglish mistranslation + meta-phrase leaks, missing casual Hinglish vocabulary, `guidance_scale=1 / guidance_scale_2=1` disabling negative prompt & CFG, and hidden original prompt in Video Studio)
+- [x] Upgrade `prompt_service.py` Hinglish detection (`STRONG_HINGLISH_WORDS` + connector-vocab pair detection), action & camera-preserving video translation, meta-wrapper stripping, and add optional `POST /api/v1/prompts/enhance` endpoint (`prompt_enhance: 10 Neurons`) with safety check before & after enhancement
+- [x] Expose Space-clamped `steps` (`4`/`6`/`8`, default `4`) & `guidance_scale` / `guidance_scale_2` (`Balanced 1.0 / 2.0 T2V, 1.0 / 3.0 I2V`, `Raw 1.0 / 1.0`, `Strict 1.5 / 3.5`), scale `QuoteRequest` ZeroGPU estimates cleanly, and display Original Prompt + Normalized Prompt Sent + Model Settings on Video Studio & History
+- [x] Write isolated tests (`0` real AI/HF calls) in `backend/tests/test_video_generation.py`
+- [x] Run isolated `pytest -v` (`59 passed, 1 skipped`) and `npm run build` (`2.80s`), and verify Hinglish prompt + Enhancer live in Video Studio (confirmed by user)
+
+## Post-Phase 8 Fix 3: Native Audio (`Lightricks/LTX-2-3`), `720p`, `1024p (Upscaled)`, & Video Ratios
+- [x] Research live ZeroGPU audio/HD Spaces (`Lightricks/LTX-2-3`, `hkchengrex/MMAudio`) and Wan 2.2 ratios (`4:3`, `3:4`), verify APIs, quotas, and obtain user approval (Option A, no MMAudio/separate upscaler)
+- [x] Add `HF_LTX_VIDEO_SPACE` in `config.py`, `backend/.env.example`, `backend/.env`, unlock `4:3` & `3:4` on `HuggingFaceWanVideoProvider`, and implement `HuggingFaceLTXVideoProvider` (`T2V` + `I2V`, `4s` @ `24 fps` native audio, `/64` grid `512p` / `720p` / `1024p_upscaled` for `1:1`/`3:2`/`2:3` only)
+- [x] Update pricing (`video_4s_512p_audio=15`, `video_4s_720p_audio=20`, `video_4s_1024p_upscaled_audio=20`), Alembic migration `0003_seed_ltx_video_pricing.py`, shared `daily_hf_gpu_seconds_limit` across Wan + LTX, and `README.md` LTX-2 Community License notice
+- [x] Update `VideoStudioPage.tsx` (Wan 2.2 Silent vs LTX-2.3 Audio selector, hide `"1024p (Upscaled)"` for incompatible ratios, I2V aspect snapping/selector), `GenerationHistoryPage.tsx`, and `CreditsPage.tsx`
+- [x] Run isolated tests (`backend/tests/test_video_ltx.py`, `59 passed, 1 skipped` total) and `npm run build` (`2.80s`), and verify 1 real `720p` LTX-2.3 audio video generation live (confirmed by user)
+
 ## Phase 9: Testing, Bug Fixes, Documentation
 - [ ] Pending
 

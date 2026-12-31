@@ -12,7 +12,15 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
-from app.db.models import CreditWallet, GenerationJob, MediaAsset, Profile, Project, SystemSetting
+from app.db.models import (
+    CreditWallet,
+    GenerationJob,
+    MediaAsset,
+    PricingSetting,
+    Profile,
+    Project,
+    SystemSetting,
+)
 from app.db.session import _get_session_factory
 from app.providers.base import (
     MAX_UPLOAD_IMAGE_BYTES,
@@ -31,7 +39,14 @@ from app.providers.base import (
     prepare_uploaded_image_for_video,
 )
 from app.providers.cloudflare import FLUX2_KLEIN_DIMENSIONS, CloudflareImageProvider
-from app.providers.huggingface import HuggingFaceWanI2VProvider, HuggingFaceWanVideoProvider
+from app.providers.huggingface import (
+    LTX_ESTIMATED_GPU_SECONDS,
+    LTX_RESOLUTION_DIMENSIONS,
+    HuggingFaceLTXVideoProvider,
+    HuggingFaceWanI2VProvider,
+    HuggingFaceWanVideoProvider,
+    predict_ltx_aspect_ratio_from_dims,
+)
 from app.schemas.credits import QuoteRequest
 from app.schemas.generations import (
     GenerationCreateResponse,
@@ -46,15 +61,19 @@ from app.schemas.generations import (
     MediaDownloadResponse,
     MediaListResponse,
     VideoCapabilitiesResponse,
+    VideoEngineCapabilitiesOut,
     VideoGenerationRequest,
     VideoI2VCapabilitiesResponse,
 )
 from app.services.credit_service import (
     CF_NEURON_COSTS,
+    HF_GPU_SECONDS_ESTIMATE,
     IMAGE_JOB_TYPES,
     QUOTA_EXCEEDED_MESSAGE,
     VIDEO_JOB_TYPES,
+    _hf_gpu_seconds_for_quote,
     check_cf_neuron_quota,
+    ensure_missing_default_pricing,
     get_cf_neuron_limit,
     get_cf_neuron_usage,
     get_credit_balances,
@@ -120,6 +139,10 @@ def get_video_i2v_provider(settings: Settings = Depends(get_settings)) -> VideoP
     return HuggingFaceWanI2VProvider(settings)
 
 
+def get_ltx_video_provider(settings: Settings = Depends(get_settings)) -> VideoProvider:
+    return HuggingFaceLTXVideoProvider(settings)
+
+
 def get_prompt_assistant(settings: Settings = Depends(get_settings)) -> ImageProvider:
     return CloudflareImageProvider(settings)
 
@@ -167,7 +190,7 @@ def get_image_capabilities(
         model_id=caps.model_id,
         is_configured=configured,
         provider_message=(
-            "Cloudflare Workers AI image provider is ready."
+            "Cloudflare Workers AI FLUX.1 schnell (1:1) & FLUX.2 klein (16:9, 9:16, 4:3, 3:4, 3:2, 2:3) are ready."
             if configured
             else "AI generation provider is not configured yet."
         ),
@@ -211,15 +234,98 @@ def _supported_i2v_durations(video_i2v_provider: VideoProvider) -> list[int]:
     return durations
 
 
+LTX_RESOLUTION_LABELS: dict[str, str] = {
+    "512p": "480p / 512p (Audio)",
+    "720p": "720p (Audio)",
+    "1024p_upscaled": "1024p (Upscaled · Audio)",
+}
+
+
+def _build_ltx_engine_capabilities(
+    db: Session,
+    ltx_video_provider: VideoProvider | None,
+    *,
+    is_i2v: bool = False,
+    vision_configured: bool = True,
+) -> VideoEngineCapabilitiesOut | None:
+    if ltx_video_provider is None:
+        return None
+    caps = ltx_video_provider.i2v_capabilities() if is_i2v else ltx_video_provider.capabilities()
+    configured = ltx_video_provider.is_configured() and (vision_configured if is_i2v else True)
+    ensure_missing_default_pricing(db)
+    rows = {
+        row.setting_key: row
+        for row in db.scalars(
+            select(PricingSetting).where(
+                PricingSetting.setting_key.in_(
+                    (
+                        "video_4s_512p_audio",
+                        "video_4s_720p_audio",
+                        "video_4s_1024p_upscaled_audio",
+                    )
+                ),
+                PricingSetting.is_active.is_(True),
+            )
+        )
+    }
+    cost_map: dict[str, int] = {}
+    if "video_4s_512p_audio" in rows:
+        cost_map["512p"] = int(rows["video_4s_512p_audio"].credit_cost)
+    if "video_4s_720p_audio" in rows:
+        cost_map["720p"] = int(rows["video_4s_720p_audio"].credit_cost)
+    if "video_4s_1024p_upscaled_audio" in rows:
+        cost_map["1024p_upscaled"] = int(rows["video_4s_1024p_upscaled_audio"].credit_cost)
+
+    if configured:
+        msg = f"Hugging Face ZeroGPU Space ({caps.model_id}) with native audio & 720p is ready."
+    elif is_i2v and not vision_configured:
+        msg = "Uploaded image safety check is unavailable. Configure Cloudflare vision safety first."
+    else:
+        msg = "LTX-2.3 Video Space is not configured yet (HF_TOKEN / HF_LTX_VIDEO_SPACE)."
+
+    return VideoEngineCapabilitiesOut(
+        engine="ltx",
+        display_name="LTX-2.3 (With Audio)",
+        provider_name=caps.provider_name,
+        model_id=caps.model_id,
+        is_configured=configured,
+        provider_message=msg,
+        supported_durations=list(caps.supported_durations),
+        supported_resolutions=list(caps.supported_resolutions),
+        resolution_labels=dict(LTX_RESOLUTION_LABELS),
+        supported_aspect_ratios=list(caps.supported_aspect_ratios),
+        aspect_ratios_by_resolution=(
+            {res: list(ratios) for res, ratios in caps.aspect_ratios_by_resolution.items()}
+            if caps.aspect_ratios_by_resolution
+            else None
+        ),
+        supports_image_to_video=caps.supports_image_to_video,
+        supports_negative_prompt=caps.supports_negative_prompt,
+        supports_audio=caps.supports_audio,
+        supports_steps=caps.supports_steps,
+        supports_guidance=caps.supports_guidance,
+        max_prompt_length=caps.max_prompt_length,
+        estimated_gpu_seconds=caps.estimated_gpu_seconds,
+        gpu_seconds_by_resolution={
+            "512p": HF_GPU_SECONDS_ESTIMATE["ltx_512p"],
+            "720p": HF_GPU_SECONDS_ESTIMATE["ltx_720p"],
+            "1024p_upscaled": HF_GPU_SECONDS_ESTIMATE["ltx_1024p_upscaled"],
+        },
+        credit_cost_by_resolution=cost_map,
+    )
+
+
 def get_video_capabilities(
     db: Session,
     user_id: uuid.UUID,
     video_provider: VideoProvider,
     video_i2v_provider: VideoProvider | None = None,
+    ltx_video_provider: VideoProvider | None = None,
 ) -> VideoCapabilitiesResponse:
     caps = video_provider.capabilities()
     configured = video_provider.is_configured()
     supported_durations = _supported_video_durations(video_provider, video_i2v_provider)
+    ltx_caps = _build_ltx_engine_capabilities(db, ltx_video_provider, is_i2v=False)
     profile = db.scalar(select(Profile).where(Profile.id == user_id))
     used_bytes = int(profile.storage_used_bytes if profile else 0)
     cap_bytes = get_per_user_storage_cap_bytes(db)
@@ -245,8 +351,13 @@ def get_video_capabilities(
         daily_video_limit=balances.app_daily_usage.video_limit,
         hf_gpu_seconds_used=balances.app_daily_usage.hf_gpu_seconds_used,
         hf_gpu_seconds_limit=balances.app_daily_usage.hf_gpu_seconds_limit,
+        default_steps=caps.default_steps,
+        max_steps=caps.max_steps,
+        default_guidance_scale=caps.default_guidance_scale,
+        default_guidance_scale_2=caps.default_guidance_scale_2,
         storage_used_bytes=used_bytes,
         storage_cap_bytes=cap_bytes,
+        ltx=ltx_caps,
     )
 
 
@@ -255,12 +366,14 @@ def get_video_i2v_capabilities(
     user_id: uuid.UUID,
     video_i2v_provider: VideoProvider,
     vision_provider: ImageProvider,
+    ltx_video_provider: VideoProvider | None = None,
 ) -> VideoI2VCapabilitiesResponse:
     caps = video_i2v_provider.i2v_capabilities()
     supported_durations = _supported_i2v_durations(video_i2v_provider)
-    configured = (
-        video_i2v_provider.is_configured()
-        and vision_provider.is_vision_safety_configured()
+    vision_ok = vision_provider.is_vision_safety_configured()
+    configured = video_i2v_provider.is_configured() and vision_ok
+    ltx_caps = _build_ltx_engine_capabilities(
+        db, ltx_video_provider, is_i2v=True, vision_configured=vision_ok
     )
     vision_model = vision_provider.edit_capabilities().vision_safety_model
     profile = db.scalar(select(Profile).where(Profile.id == user_id))
@@ -303,10 +416,15 @@ def get_video_i2v_capabilities(
         daily_video_limit=balances.app_daily_usage.video_limit,
         hf_gpu_seconds_used=balances.app_daily_usage.hf_gpu_seconds_used,
         hf_gpu_seconds_limit=balances.app_daily_usage.hf_gpu_seconds_limit,
+        default_steps=caps.default_steps,
+        max_steps=caps.max_steps,
+        default_guidance_scale=caps.default_guidance_scale,
+        default_guidance_scale_2=caps.default_guidance_scale_2,
         cf_neurons_used=balances.app_daily_usage.cf_neurons_used,
         cf_neurons_limit=balances.app_daily_usage.cf_neurons_limit,
         storage_used_bytes=used_bytes,
         storage_cap_bytes=cap_bytes,
+        ltx=ltx_caps,
     )
 
 
@@ -573,7 +691,11 @@ def _preflight_and_moderate(
         )
 
     try:
-        normalized_res = normalize_prompt(original_prompt, ai_client=text_client)  # type: ignore[arg-type]
+        normalized_res = normalize_prompt(
+            original_prompt,
+            ai_client=text_client,  # type: ignore[arg-type]
+            media_type="video" if quote_req.media_type == "video" else "image",
+        )
         if normalized_res.used_ai_normalization:
             record_cf_neuron_usage(
                 db, category="translation", neurons=CF_NEURON_COSTS["translation"]
@@ -645,7 +767,7 @@ def submit_image_generation(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
-                f"Connected model ({caps.model_id}) supports aspect ratios "
+                f"Connected provider supports aspect ratios "
                 f"{', '.join(caps.supported_aspect_ratios)} only."
             ),
         )
@@ -655,6 +777,14 @@ def submit_image_generation(
             detail=(
                 f"Connected model ({caps.model_id}) supports quality options "
                 f"{', '.join(caps.supported_qualities)} only."
+            ),
+        )
+    if payload.aspect_ratio != "1:1" and payload.quality != "standard":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "Non-1:1 aspect ratios use FLUX.2 klein at fixed 4 steps (standard quality, 5 credits). "
+                "High-Quality 8 steps is supported on 1:1 FLUX.1 schnell only."
             ),
         )
 
@@ -668,7 +798,11 @@ def submit_image_generation(
     if replay is not None:
         return replay, False
 
-    quote_req = QuoteRequest(media_type="image", quality=payload.quality)
+    quote_req = QuoteRequest(
+        media_type="image",
+        quality=payload.quality,
+        aspect_ratio=payload.aspect_ratio,
+    )
     target_project, normalized_res = _preflight_and_moderate(
         db,
         user_id=user_id,
@@ -691,11 +825,15 @@ def submit_image_generation(
 
     if not replayed:
         try:
-            steps = 8 if payload.quality == "high_quality" else 4
+            uses_klein = payload.aspect_ratio != "1:1"
+            steps = 4 if uses_klein else (8 if payload.quality == "high_quality" else 4)
+            selected_model = (
+                image_provider.edit_capabilities().model_id if uses_klein else caps.model_id
+            )
             job.normalized_prompt = normalized_res.normalized_prompt
             job.detected_language = normalized_res.detected_language
             job.provider_name = caps.provider_name
-            job.model_name = caps.model_id
+            job.model_name = selected_model
             job.status = "waiting_in_queue"
             job.settings_json = {
                 **(job.settings_json or {}),
@@ -741,12 +879,15 @@ def submit_video_generation(
     storage_service: StorageService,
     prompt_assistant: ImageProvider | None = None,
     video_i2v_provider: VideoProvider | None = None,
+    ltx_video_provider: VideoProvider | None = None,
 ) -> tuple[GenerationCreateResponse, bool]:
     """
     Validate requested video settings against live Space capabilities, run safety moderation &
     multilingual normalization, atomically reserve credits + app daily limit, and queue the job.
     """
-    if not video_provider.is_configured():
+    engine = payload.engine
+    active_provider = ltx_video_provider if engine == "ltx" else video_provider
+    if active_provider is None or not active_provider.is_configured():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="AI generation provider is not configured yet.",
@@ -764,8 +905,12 @@ def submit_video_generation(
             detail="Idempotency-Key header is required.",
         )
 
-    caps = video_provider.capabilities()
-    supported_durations = _supported_video_durations(video_provider, video_i2v_provider)
+    caps = active_provider.capabilities()
+    supported_durations = (
+        list(caps.supported_durations)
+        if engine == "ltx"
+        else _supported_video_durations(active_provider, video_i2v_provider)
+    )
     if payload.duration_seconds not in supported_durations:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -774,7 +919,10 @@ def submit_video_generation(
                 f"{', '.join(str(d) + 's' for d in supported_durations)} only."
             ),
         )
-    if payload.resolution not in caps.supported_resolutions:
+    resolved_resolution = (
+        "512p" if (engine == "ltx" and payload.resolution == "480p") else payload.resolution
+    )
+    if resolved_resolution not in caps.supported_resolutions:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
@@ -788,6 +936,19 @@ def submit_video_generation(
             detail=(
                 f"Connected model ({caps.model_id}) supports aspect ratios "
                 f"{', '.join(caps.supported_aspect_ratios)} only."
+            ),
+        )
+    if (
+        caps.aspect_ratios_by_resolution
+        and resolved_resolution in caps.aspect_ratios_by_resolution
+        and payload.aspect_ratio not in caps.aspect_ratios_by_resolution[resolved_resolution]
+    ):
+        allowed = ", ".join(caps.aspect_ratios_by_resolution[resolved_resolution])
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"1024p (Upscaled) on {caps.model_id} is only available for aspect ratios "
+                f"{allowed}. No credits were charged."
             ),
         )
 
@@ -804,9 +965,21 @@ def submit_video_generation(
     quote_req = QuoteRequest(
         media_type="video",
         duration_seconds=payload.duration_seconds,  # type: ignore[arg-type]
-        resolution=payload.resolution,  # type: ignore[arg-type]
+        resolution=resolved_resolution,  # type: ignore[arg-type]
+        engine=engine,
+        aspect_ratio=payload.aspect_ratio,
+        steps=payload.steps,
     )
-    clean_neg = payload.negative_prompt.strip() if payload.negative_prompt else None
+    clean_neg = (
+        None
+        if engine == "ltx" or not caps.supports_negative_prompt
+        else (payload.negative_prompt.strip() if payload.negative_prompt else None)
+    )
+    clean_enhanced = (
+        clean_prompt_text(payload.enhanced_prompt)
+        if payload.enhanced_prompt and payload.enhanced_prompt.strip()
+        else None
+    )
     target_project, normalized_res = _preflight_and_moderate(
         db,
         user_id=user_id,
@@ -816,6 +989,30 @@ def submit_video_generation(
         project_id=payload.project_id,
         prompt_assistant=prompt_assistant,
     )
+    if clean_enhanced and clean_enhanced.lower() != normalized_res.normalized_prompt.lower():
+        mod_client = (
+            prompt_assistant
+            if (prompt_assistant and hasattr(prompt_assistant, "run_moderation_check"))
+            else None
+        )
+        if prompt_assistant is not None and prompt_assistant.is_configured():
+            check_cf_neuron_quota(db, additional_neurons=CF_NEURON_COSTS["text_safety"])
+        try:
+            enforce_prompt_safety(
+                original_prompt=clean_enhanced,
+                ai_client=mod_client,  # type: ignore[arg-type]
+                on_ai_call=lambda: record_cf_neuron_usage(
+                    db, category="text_safety", neurons=CF_NEURON_COSTS["text_safety"]
+                ),
+            )
+        except ProviderQuotaError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)
+            ) from exc
+        except ProviderError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            ) from exc
 
     job, remaining_balance, replayed = reserve_generation_credits(
         db,
@@ -829,7 +1026,25 @@ def submit_video_generation(
 
     if not replayed:
         try:
-            job.normalized_prompt = normalized_res.normalized_prompt
+            resolved_g1 = round(float(payload.guidance_scale), 2)
+            resolved_g2 = round(
+                float(
+                    payload.guidance_scale_2
+                    if payload.guidance_scale_2 is not None
+                    else caps.default_guidance_scale_2
+                ),
+                2,
+            )
+            _, est_gpu = _hf_gpu_seconds_for_quote(
+                quote_req, job_type_override="text_to_video"
+            )
+            ltx_dims = (
+                LTX_RESOLUTION_DIMENSIONS.get(resolved_resolution, {}).get(payload.aspect_ratio)
+                if engine == "ltx"
+                else None
+            )
+            final_sent_prompt = clean_enhanced or normalized_res.normalized_prompt
+            job.normalized_prompt = final_sent_prompt
             job.negative_prompt = clean_neg
             job.detected_language = normalized_res.detected_language
             job.provider_name = caps.provider_name
@@ -837,15 +1052,29 @@ def submit_video_generation(
             job.status = "waiting_in_queue"
             job.settings_json = {
                 **(job.settings_json or {}),
+                "engine": engine,
+                "supports_audio": caps.supports_audio,
                 "duration_seconds": payload.duration_seconds,
-                "resolution": payload.resolution,
+                "resolution": resolved_resolution,
                 "aspect_ratio": payload.aspect_ratio,
+                **({"width": ltx_dims[0], "height": ltx_dims[1]} if ltx_dims else {}),
+                "steps": payload.steps,
+                "guidance_scale": resolved_g1,
+                "guidance_scale_2": resolved_g2,
+                "estimated_gpu_seconds": est_gpu,
+                "used_prompt_enhancer": bool(
+                    clean_enhanced
+                    and clean_enhanced.lower() != normalized_res.normalized_prompt.lower()
+                ),
+                "literal_normalized_prompt": normalized_res.normalized_prompt,
                 "space_id": caps.model_id,
-                "clip_chaining": payload.duration_seconds in (6, 8),
+                "clip_chaining": (engine == "wan" and payload.duration_seconds in (6, 8)),
                 "subclip_durations": (
                     [3, 3]
-                    if payload.duration_seconds == 6
-                    else ([4, 4] if payload.duration_seconds == 8 else [4])
+                    if (engine == "wan" and payload.duration_seconds == 6)
+                    else (
+                        [4, 4] if (engine == "wan" and payload.duration_seconds == 8) else [4]
+                    )
                 ),
             }
             job.updated_at = datetime.now(timezone.utc)
@@ -1064,17 +1293,24 @@ def _moderate_uploaded_image_and_prompts(
     prepared_bytes: bytes,
     prepared_mime: str,
     vision_client: ImageProvider,
+    media_type: str = "image",
+    enhanced_prompt: str | None = None,
 ) -> tuple[NormalizedPromptResult, VisionSafetyResult]:
     needed_neurons = (
         CF_NEURON_COSTS["image_safety"]
         + CF_NEURON_COSTS["text_safety"]
         + (CF_NEURON_COSTS["text_safety"] if negative_prompt and negative_prompt.strip() else 0)
+        + (CF_NEURON_COSTS["text_safety"] if enhanced_prompt and enhanced_prompt.strip() else 0)
     )
     check_cf_neuron_quota(db, additional_neurons=needed_neurons)
 
     try:
         text_client = vision_client if hasattr(vision_client, "run_text_chat") else None
-        normalized_res = normalize_prompt(original_prompt, ai_client=text_client)  # type: ignore[arg-type]
+        normalized_res = normalize_prompt(
+            original_prompt,
+            ai_client=text_client,  # type: ignore[arg-type]
+            media_type=media_type,
+        )
         if normalized_res.used_ai_normalization:
             record_cf_neuron_usage(
                 db, category="translation", neurons=CF_NEURON_COSTS["translation"]
@@ -1102,6 +1338,17 @@ def _moderate_uploaded_image_and_prompts(
             )
             enforce_prompt_safety(
                 original_prompt=negative_prompt.strip(),
+                ai_client=mod_client,  # type: ignore[arg-type]
+                on_ai_call=lambda: record_cf_neuron_usage(
+                    db, category="text_safety", neurons=CF_NEURON_COSTS["text_safety"]
+                ),
+            )
+        if enhanced_prompt and enhanced_prompt.strip():
+            mod_client = (
+                vision_client if hasattr(vision_client, "run_moderation_check") else None
+            )
+            enforce_prompt_safety(
+                original_prompt=enhanced_prompt.strip(),
                 ai_client=mod_client,  # type: ignore[arg-type]
                 on_ai_call=lambda: record_cf_neuron_usage(
                     db, category="text_safety", neurons=CF_NEURON_COSTS["text_safety"]
@@ -1207,7 +1454,11 @@ def submit_image_edit_generation(
             detail=f"Prompt must be between 3 and {caps.max_prompt_length} characters.",
         )
 
-    quote_req = QuoteRequest(media_type="image", quality="standard_editing")
+    quote_req = QuoteRequest(
+        media_type="image",
+        quality="standard_editing",
+        aspect_ratio=aspect_ratio,
+    )
     quote = quote_generation(db, user_id, quote_req)
     if not quote.quota_available:
         raise HTTPException(
@@ -1323,22 +1574,34 @@ def submit_video_i2v_generation(
     *,
     user_id: uuid.UUID,
     raw_prompt: str,
+    enhanced_prompt: str | None = None,
     negative_prompt: str | None,
     raw_image_bytes: bytes,
     duration_seconds: int,
     resolution: str,
+    engine: str = "wan",
+    aspect_ratio: str = "auto",
+    steps: int = 4,
+    guidance_scale: float = 1.0,
+    guidance_scale_2: float | None = None,
     confirm_image_rights: bool,
     project_id: uuid.UUID | None,
     idempotency_key: str,
     video_i2v_provider: VideoProvider,
     vision_client: ImageProvider,
     storage_service: StorageService,
+    ltx_video_provider: VideoProvider | None = None,
 ) -> tuple[GenerationCreateResponse, bool, bytes]:
     """
     Validate uploaded image, user rights checkbox, Space capabilities, and fail-closed
-    vision + prompt safety BEFORE reserving 10 video credits, then queue sequential I2V worker.
+    vision + prompt safety BEFORE reserving credits, then queue sequential I2V worker.
     """
-    if not video_i2v_provider.is_configured() or not vision_client.is_vision_safety_configured():
+    active_provider = ltx_video_provider if engine == "ltx" else video_i2v_provider
+    if (
+        active_provider is None
+        or not active_provider.is_configured()
+        or not vision_client.is_vision_safety_configured()
+    ):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Uploaded image safety check or Image-to-Video provider is unavailable. No credits were charged.",
@@ -1365,8 +1628,12 @@ def submit_video_i2v_generation(
             ),
         )
 
-    caps = video_i2v_provider.i2v_capabilities()
-    supported_durations = _supported_i2v_durations(video_i2v_provider)
+    caps = active_provider.i2v_capabilities()
+    supported_durations = (
+        list(caps.supported_durations)
+        if engine == "ltx"
+        else _supported_i2v_durations(active_provider)
+    )
     if duration_seconds not in supported_durations:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -1375,7 +1642,10 @@ def submit_video_i2v_generation(
                 f"{', '.join(str(d) + 's' for d in supported_durations)} only."
             ),
         )
-    if resolution not in caps.supported_resolutions:
+    resolved_resolution = (
+        "512p" if (engine == "ltx" and resolution == "480p") else resolution
+    )
+    if resolved_resolution not in caps.supported_resolutions:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
@@ -1383,6 +1653,30 @@ def submit_video_i2v_generation(
                 f"{', '.join(caps.supported_resolutions)} only."
             ),
         )
+
+    cleaned_ratio = (aspect_ratio or "auto").strip() or "auto"
+    if engine == "ltx" and cleaned_ratio != "auto":
+        if cleaned_ratio not in caps.supported_aspect_ratios:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"Connected model ({caps.model_id}) supports aspect ratios "
+                    f"{', '.join(caps.supported_aspect_ratios)} only."
+                ),
+            )
+        if (
+            caps.aspect_ratios_by_resolution
+            and resolved_resolution in caps.aspect_ratios_by_resolution
+            and cleaned_ratio not in caps.aspect_ratios_by_resolution[resolved_resolution]
+        ):
+            allowed = ", ".join(caps.aspect_ratios_by_resolution[resolved_resolution])
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"1024p (Upscaled) on {caps.model_id} is only available for aspect ratios "
+                    f"{allowed}. No credits were charged."
+                ),
+            )
 
     replay = _replay_existing_job(
         db,
@@ -1400,13 +1694,61 @@ def submit_video_i2v_generation(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Prompt must be between 3 and {caps.max_prompt_length} characters.",
         )
-    clean_neg = negative_prompt.strip()[:1000] if negative_prompt and negative_prompt.strip() else None
+    clean_neg = (
+        None
+        if engine == "ltx" or not caps.supports_negative_prompt
+        else (negative_prompt.strip()[:1000] if negative_prompt and negative_prompt.strip() else None)
+    )
+    clean_enhanced = (
+        clean_prompt_text(enhanced_prompt)
+        if enhanced_prompt and enhanced_prompt.strip()
+        else None
+    )
+
+    try:
+        prepared_bytes, prepared_mime, norm_w, norm_h = prepare_uploaded_image_for_video(
+            raw_image_bytes,
+            max_bytes=MAX_UPLOAD_IMAGE_BYTES,
+            max_edge=1280,
+        )
+    except ProviderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    resolved_aspect = (
+        (
+            predict_ltx_aspect_ratio_from_dims(norm_w, norm_h)
+            if cleaned_ratio == "auto"
+            else cleaned_ratio
+        )
+        if engine == "ltx"
+        else _predict_i2v_aspect_ratio(norm_w, norm_h)
+    )
+    if (
+        engine == "ltx"
+        and caps.aspect_ratios_by_resolution
+        and resolved_resolution in caps.aspect_ratios_by_resolution
+        and resolved_aspect not in caps.aspect_ratios_by_resolution[resolved_resolution]
+    ):
+        allowed = ", ".join(caps.aspect_ratios_by_resolution[resolved_resolution])
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"1024p (Upscaled) is only available for aspect ratios {allowed} "
+                f"(image snapped to {resolved_aspect}). Select a supported ratio or 720p."
+            ),
+        )
 
     quote_req = QuoteRequest(
         media_type="video",
         duration_seconds=duration_seconds,  # type: ignore[arg-type]
-        resolution=resolution,  # type: ignore[arg-type]
+        resolution=resolved_resolution,  # type: ignore[arg-type]
+        engine="ltx" if engine == "ltx" else "wan",
+        aspect_ratio=resolved_aspect,
         job_type="image_to_video",
+        steps=steps,
     )
     quote = quote_generation(db, user_id, quote_req)
     if not quote.quota_available:
@@ -1433,18 +1775,6 @@ def submit_video_i2v_generation(
             detail="Free storage cap reached. Delete old media in My Creations before generating more.",
         )
 
-    try:
-        prepared_bytes, prepared_mime, norm_w, norm_h = prepare_uploaded_image_for_video(
-            raw_image_bytes,
-            max_bytes=MAX_UPLOAD_IMAGE_BYTES,
-            max_edge=1280,
-        )
-    except ProviderError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=str(exc),
-        ) from exc
-
     target_project = _resolve_target_project(db, user_id, project_id)
     normalized_res, vision_verdict = _moderate_uploaded_image_and_prompts(
         db,
@@ -1453,6 +1783,8 @@ def submit_video_i2v_generation(
         prepared_bytes=prepared_bytes,
         prepared_mime=prepared_mime,
         vision_client=vision_client,
+        media_type="video",
+        enhanced_prompt=clean_enhanced,
     )
 
     job, remaining_balance, replayed = reserve_generation_credits(
@@ -1467,8 +1799,24 @@ def submit_video_i2v_generation(
 
     if not replayed:
         try:
-            predicted_aspect = _predict_i2v_aspect_ratio(norm_w, norm_h)
-            job.normalized_prompt = normalized_res.normalized_prompt
+            resolved_g1 = round(float(guidance_scale), 2)
+            resolved_g2 = round(
+                float(
+                    guidance_scale_2
+                    if guidance_scale_2 is not None
+                    else caps.default_guidance_scale_2
+                ),
+                2,
+            )
+            _, est_gpu = _hf_gpu_seconds_for_quote(
+                quote_req, job_type_override="image_to_video"
+            )
+            ltx_dims = (
+                LTX_RESOLUTION_DIMENSIONS.get(resolved_resolution, {}).get(resolved_aspect)
+                if engine == "ltx"
+                else None
+            )
+            job.normalized_prompt = clean_enhanced or normalized_res.normalized_prompt
             job.negative_prompt = clean_neg
             job.detected_language = normalized_res.detected_language
             job.provider_name = caps.provider_name
@@ -1476,9 +1824,21 @@ def submit_video_i2v_generation(
             job.status = "waiting_in_queue"
             job.settings_json = {
                 **(job.settings_json or {}),
+                "engine": engine,
+                "supports_audio": caps.supports_audio,
                 "duration_seconds": duration_seconds,
-                "resolution": resolution,
-                "aspect_ratio": predicted_aspect,
+                "resolution": resolved_resolution,
+                "aspect_ratio": resolved_aspect,
+                **({"width": ltx_dims[0], "height": ltx_dims[1]} if ltx_dims else {}),
+                "steps": steps,
+                "guidance_scale": resolved_g1,
+                "guidance_scale_2": resolved_g2,
+                "estimated_gpu_seconds": est_gpu,
+                "used_prompt_enhancer": bool(
+                    clean_enhanced
+                    and clean_enhanced.lower() != normalized_res.normalized_prompt.lower()
+                ),
+                "literal_normalized_prompt": normalized_res.normalized_prompt,
                 "source_width": norm_w,
                 "source_height": norm_h,
                 "source_mime_type": prepared_mime,
@@ -1486,11 +1846,11 @@ def submit_video_i2v_generation(
                 "contains_real_person": vision_verdict.contains_real_person,
                 "image_safety_summary": vision_verdict.summary,
                 "space_id": caps.model_id,
-                "clip_chaining": duration_seconds in (6, 8),
+                "clip_chaining": (engine == "wan" and duration_seconds in (6, 8)),
                 "subclip_durations": (
                     [3, 3]
-                    if duration_seconds == 6
-                    else ([4, 4] if duration_seconds == 8 else [4])
+                    if (engine == "wan" and duration_seconds == 6)
+                    else ([4, 4] if (engine == "wan" and duration_seconds == 8) else [4])
                 ),
             }
             job.updated_at = datetime.now(timezone.utc)
@@ -1752,6 +2112,11 @@ def _execute_chained_second_clip_and_join(
             tmp_file.write(last_frame_png)
             tmp_path = tmp_file.name
 
+        settings_dict = job.settings_json or {}
+        steps = int(settings_dict.get("steps") or 4)
+        guidance_scale = float(settings_dict.get("guidance_scale") or 1.0)
+        guidance_scale_2 = float(settings_dict.get("guidance_scale_2") or 3.0)
+
         clip2_start = time.monotonic()
         clip2_output = video_i2v_provider.generate_image_to_video(
             VideoGenerationInput(
@@ -1762,6 +2127,9 @@ def _execute_chained_second_clip_and_join(
                 resolution=resolution,
                 aspect_ratio=clip1_output.aspect_ratio,
                 source_image_path=tmp_path,
+                steps=steps,
+                guidance_scale=guidance_scale,
+                guidance_scale_2=guidance_scale_2,
             ),
             on_status=on_status,
         )
@@ -1806,10 +2174,11 @@ def process_video_generation_job(
     video_provider: VideoProvider,
     storage_service: StorageService,
     video_i2v_provider: VideoProvider | None = None,
+    ltx_video_provider: VideoProvider | None = None,
 ) -> None:
     """
     Execute a queued Text-to-Video job strictly one provider job at a time via
-    _VIDEO_PROVIDER_LOCK (supporting 4s single-clip and 6s/8s two-clip ffmpeg chaining).
+    _VIDEO_PROVIDER_LOCK (supporting Wan 4s/6s/8s and LTX-2.3 4s w/ native audio).
     """
 
     def _exec(
@@ -1819,15 +2188,24 @@ def process_video_generation_job(
         touch_heartbeat: Callable[[], None],
     ) -> VideoGenerationOutput:
         settings_dict = job.settings_json or {}
+        engine = str(settings_dict.get("engine") or "wan")
         total_duration = int(settings_dict.get("duration_seconds") or 4)
         resolution = str(settings_dict.get("resolution") or "480p")
         aspect_ratio = str(settings_dict.get("aspect_ratio") or "16:9")
+        steps = int(settings_dict.get("steps") or 4)
+        guidance_scale = float(settings_dict.get("guidance_scale") or 1.0)
+        guidance_scale_2 = float(settings_dict.get("guidance_scale_2") or 2.0)
 
-        is_chained = total_duration in (6, 8)
+        active_provider = (
+            ltx_video_provider
+            if (engine == "ltx" and ltx_video_provider is not None)
+            else video_provider
+        )
+        is_chained = engine == "wan" and total_duration in (6, 8)
         clip1_duration = total_duration // 2 if is_chained else total_duration
 
         clip1_start = time.monotonic()
-        clip1_output = video_provider.generate_video(
+        clip1_output = active_provider.generate_video(
             VideoGenerationInput(
                 original_prompt=job.original_prompt,
                 normalized_prompt=job.normalized_prompt or job.original_prompt,
@@ -1835,6 +2213,10 @@ def process_video_generation_job(
                 duration_seconds=clip1_duration,
                 resolution=resolution,
                 aspect_ratio=aspect_ratio,
+                steps=steps,
+                guidance_scale=guidance_scale,
+                guidance_scale_2=guidance_scale_2,
+                include_audio=(engine == "ltx"),
             ),
             on_status=on_status,
         )
@@ -1875,10 +2257,11 @@ def process_video_i2v_generation_job(
     video_i2v_provider: VideoProvider,
     storage_service: StorageService,
     source_image_bytes: bytes,
+    ltx_video_provider: VideoProvider | None = None,
 ) -> None:
     """
     Execute a queued Image-to-Video job strictly one provider job at a time via
-    _VIDEO_PROVIDER_LOCK (supporting 4s single-clip and 6s/8s two-clip ffmpeg chaining).
+    _VIDEO_PROVIDER_LOCK (supporting Wan 4s/6s/8s and LTX-2.3 4s w/ native audio).
     """
 
     def _exec(
@@ -1888,11 +2271,20 @@ def process_video_i2v_generation_job(
         touch_heartbeat: Callable[[], None],
     ) -> VideoGenerationOutput:
         settings_dict = job.settings_json or {}
+        engine = str(settings_dict.get("engine") or "wan")
         total_duration = int(settings_dict.get("duration_seconds") or 4)
         resolution = str(settings_dict.get("resolution") or "480p")
         aspect_ratio = str(settings_dict.get("aspect_ratio") or "16:9")
+        steps = int(settings_dict.get("steps") or 4)
+        guidance_scale = float(settings_dict.get("guidance_scale") or 1.0)
+        guidance_scale_2 = float(settings_dict.get("guidance_scale_2") or 3.0)
 
-        is_chained = total_duration in (6, 8)
+        active_provider = (
+            ltx_video_provider
+            if (engine == "ltx" and ltx_video_provider is not None)
+            else video_i2v_provider
+        )
+        is_chained = engine == "wan" and total_duration in (6, 8)
         clip1_duration = total_duration // 2 if is_chained else total_duration
 
         tmp_path: str | None = None
@@ -1904,7 +2296,7 @@ def process_video_i2v_generation_job(
                 tmp_path = tmp_file.name
 
             clip1_start = time.monotonic()
-            clip1_output = video_i2v_provider.generate_image_to_video(
+            clip1_output = active_provider.generate_image_to_video(
                 VideoGenerationInput(
                     original_prompt=job.original_prompt,
                     normalized_prompt=job.normalized_prompt or job.original_prompt,
@@ -1913,6 +2305,10 @@ def process_video_i2v_generation_job(
                     resolution=resolution,
                     aspect_ratio=aspect_ratio,
                     source_image_path=tmp_path,
+                    steps=steps,
+                    guidance_scale=guidance_scale,
+                    guidance_scale_2=guidance_scale_2,
+                    include_audio=(engine == "ltx"),
                 ),
                 on_status=on_status,
             )

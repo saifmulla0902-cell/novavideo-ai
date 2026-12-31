@@ -44,8 +44,11 @@ export function CreditsPage() {
 
   // Quote tester state
   const [quoteMediaType, setQuoteMediaType] = useState<"image" | "video">("video");
+  const [quoteEngine, setQuoteEngine] = useState<"wan" | "ltx">("wan");
   const [quoteDuration, setQuoteDuration] = useState<4 | 6 | 8>(4);
-  const [quoteResolution, setQuoteResolution] = useState<"480p" | "720p">("480p");
+  const [quoteResolution, setQuoteResolution] = useState<
+    "480p" | "512p" | "720p" | "1024p_upscaled"
+  >("480p");
   const [quoteQuality, setQuoteQuality] = useState<
     "standard" | "high_quality" | "standard_editing"
   >("standard");
@@ -102,7 +105,8 @@ export function CreditsPage() {
         quoteMediaType === "video"
           ? {
               media_type: "video",
-              duration_seconds: quoteDuration,
+              engine: quoteEngine,
+              duration_seconds: quoteEngine === "ltx" ? 4 : quoteDuration,
               resolution: quoteResolution,
             }
           : {
@@ -241,15 +245,25 @@ export function CreditsPage() {
                 Video Options
               </div>
               <ul className="divide-y divide-zinc-800/70 text-xs">
-                {(pricingData?.video ?? []).map((item) => (
-                  <li key={item.setting_key} className="flex justify-between px-3.5 py-2">
-                    <span className="text-zinc-400">
-                      {String(item.spec_json.duration_seconds)}s ·{" "}
-                      {String(item.spec_json.resolution)}
-                    </span>
-                    <span className="font-mono text-zinc-100">{item.credit_cost} cr</span>
-                  </li>
-                ))}
+                {(pricingData?.video ?? []).map((item) => {
+                  const resRaw = String(item.spec_json.resolution ?? "");
+                  const resLabel =
+                    resRaw === "1024p_upscaled"
+                      ? "1024p (Upscaled)"
+                      : resRaw === "512p"
+                        ? "480p/512p"
+                        : resRaw;
+                  const hasAudio = Boolean(item.spec_json.audio);
+                  return (
+                    <li key={item.setting_key} className="flex justify-between px-3.5 py-2">
+                      <span className="text-zinc-400">
+                        {String(item.spec_json.duration_seconds)}s · {resLabel}
+                        {hasAudio ? " (Audio)" : ""}
+                      </span>
+                      <span className="font-mono text-zinc-100">{item.credit_cost} cr</span>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
 
@@ -307,25 +321,55 @@ export function CreditsPage() {
           </div>
 
           {quoteMediaType === "video" ? (
-            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <div className="mt-3 grid gap-3 sm:grid-cols-3">
               <select
-                value={quoteDuration}
-                onChange={(e) => setQuoteDuration(Number(e.target.value) as 4 | 6 | 8)}
-                aria-label="Quote duration"
+                value={quoteEngine}
+                onChange={(e) => {
+                  const nextEngine = e.target.value as "wan" | "ltx";
+                  setQuoteEngine(nextEngine);
+                  if (nextEngine === "ltx") {
+                    setQuoteDuration(4);
+                    setQuoteResolution("720p");
+                  } else {
+                    setQuoteResolution("480p");
+                  }
+                }}
+                aria-label="Quote video engine"
                 className="rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-200"
               >
+                <option value="wan">Wan 2.2 (Silent)</option>
+                <option value="ltx">LTX-2.3 (Audio)</option>
+              </select>
+              <select
+                value={quoteEngine === "ltx" ? 4 : quoteDuration}
+                disabled={quoteEngine === "ltx"}
+                onChange={(e) => setQuoteDuration(Number(e.target.value) as 4 | 6 | 8)}
+                aria-label="Quote duration"
+                className="rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 disabled:opacity-60"
+              >
                 <option value={4}>4 seconds</option>
-                <option value={6}>6 seconds</option>
-                <option value={8}>8 seconds</option>
+                {quoteEngine === "wan" && <option value={6}>6 seconds</option>}
+                {quoteEngine === "wan" && <option value={8}>8 seconds</option>}
               </select>
               <select
                 value={quoteResolution}
-                onChange={(e) => setQuoteResolution(e.target.value as "480p" | "720p")}
+                onChange={(e) =>
+                  setQuoteResolution(
+                    e.target.value as "480p" | "512p" | "720p" | "1024p_upscaled",
+                  )
+                }
                 aria-label="Quote resolution"
                 className="rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-200"
               >
-                <option value="480p">480p</option>
-                <option value="720p">720p</option>
+                {quoteEngine === "ltx" ? (
+                  <>
+                    <option value="512p">480p / 512p (15 cr · Audio)</option>
+                    <option value="720p">720p (20 cr · Audio)</option>
+                    <option value="1024p_upscaled">1024p (Upscaled) (20 cr · 1:1/3:2/2:3)</option>
+                  </>
+                ) : (
+                  <option value="480p">480p (Wan Silent)</option>
+                )}
               </select>
             </div>
           ) : (

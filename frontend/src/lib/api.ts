@@ -108,9 +108,12 @@ export interface PricingListResponse {
 export interface QuoteRequest {
   media_type: "image" | "video";
   quality?: "standard" | "high_quality" | "standard_editing";
+  aspect_ratio?: string;
   duration_seconds?: 4 | 6 | 8;
-  resolution?: "480p" | "720p";
+  resolution?: "480p" | "512p" | "720p" | "1024p_upscaled";
+  engine?: "wan" | "ltx";
   job_type?: "text_to_video" | "image_to_video";
+  steps?: number;
 }
 
 export interface QuoteResponse {
@@ -376,6 +379,19 @@ export interface PromptAnalysisResponse {
   moderation_reason: string | null;
 }
 
+export interface PromptEnhanceResponse {
+  original_prompt: string;
+  normalized_prompt: string;
+  enhanced_prompt: string;
+  detected_language: string;
+  detected_language_name: string;
+  was_translated: boolean;
+  used_ai_normalization: boolean;
+  used_ai_enhancement: boolean;
+  is_safe: boolean;
+  moderation_reason: string | null;
+}
+
 export async function fetchImageCapabilities(
   accessToken: string,
 ): Promise<ImageCapabilitiesResponse> {
@@ -443,6 +459,7 @@ export async function createImageEditGeneration(
 export async function analyzePromptText(
   accessToken: string,
   prompt: string,
+  mediaType: "image" | "video" = "image",
 ): Promise<PromptAnalysisResponse> {
   const res = await fetch(`${API_BASE_URL}/api/v1/prompts/analyze`, {
     method: "POST",
@@ -450,12 +467,31 @@ export async function analyzePromptText(
       Authorization: `Bearer ${accessToken}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ prompt }),
+    body: JSON.stringify({ prompt, media_type: mediaType }),
   });
   if (!res.ok) {
     throw new Error(await parseErrorMessage(res));
   }
   return (await res.json()) as PromptAnalysisResponse;
+}
+
+export async function enhancePromptText(
+  accessToken: string,
+  prompt: string,
+  mode: "text_to_video" | "image_to_video" = "text_to_video",
+): Promise<PromptEnhanceResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/prompts/enhance`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ prompt, mode }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as PromptEnhanceResponse;
 }
 
 export async function createImageGeneration(
@@ -595,6 +631,29 @@ export async function reportMediaItem(
   return (await res.json()) as MediaAssetOut;
 }
 
+export interface VideoEngineCapabilitiesOut {
+  engine: "wan" | "ltx";
+  display_name: string;
+  provider_name: string;
+  model_id: string;
+  is_configured: boolean;
+  provider_message: string;
+  supported_durations: number[];
+  supported_resolutions: string[];
+  resolution_labels: Record<string, string>;
+  supported_aspect_ratios: string[];
+  aspect_ratios_by_resolution?: Record<string, string[]> | null;
+  supports_image_to_video: boolean;
+  supports_negative_prompt: boolean;
+  supports_audio: boolean;
+  supports_steps: boolean;
+  supports_guidance: boolean;
+  max_prompt_length: number;
+  estimated_gpu_seconds: number;
+  gpu_seconds_by_resolution?: Record<string, number>;
+  credit_cost_by_resolution?: Record<string, number>;
+}
+
 export interface VideoCapabilitiesResponse {
   provider_name: string;
   model_id: string;
@@ -611,8 +670,13 @@ export interface VideoCapabilitiesResponse {
   daily_video_limit: number;
   hf_gpu_seconds_used?: number;
   hf_gpu_seconds_limit?: number;
+  default_steps?: number;
+  max_steps?: number;
+  default_guidance_scale?: number;
+  default_guidance_scale_2?: number;
   storage_used_bytes: number;
   storage_cap_bytes: number;
+  ltx?: VideoEngineCapabilitiesOut | null;
 }
 
 export interface VideoI2VCapabilitiesResponse {
@@ -633,10 +697,15 @@ export interface VideoI2VCapabilitiesResponse {
   daily_video_limit: number;
   hf_gpu_seconds_used: number;
   hf_gpu_seconds_limit: number;
+  default_steps?: number;
+  max_steps?: number;
+  default_guidance_scale?: number;
+  default_guidance_scale_2?: number;
   cf_neurons_used: number;
   cf_neurons_limit: number;
   storage_used_bytes: number;
   storage_cap_bytes: number;
+  ltx?: VideoEngineCapabilitiesOut | null;
 }
 
 export async function fetchVideoCapabilities(
@@ -673,10 +742,15 @@ export async function createVideoGeneration(
   accessToken: string,
   payload: {
     prompt: string;
+    enhanced_prompt?: string | null;
     negative_prompt?: string | null;
+    engine?: "wan" | "ltx";
     duration_seconds: number;
     resolution: string;
     aspect_ratio: string;
+    steps?: number;
+    guidance_scale?: number;
+    guidance_scale_2?: number;
     project_id?: string | null;
   },
   idempotencyKey: string,
@@ -701,9 +775,15 @@ export async function createVideoI2VGeneration(
   payload: {
     imageFile: File;
     prompt: string;
+    enhanced_prompt?: string | null;
     negative_prompt?: string | null;
+    engine?: "wan" | "ltx";
     duration_seconds: number;
     resolution: string;
+    aspect_ratio?: string;
+    steps?: number;
+    guidance_scale?: number;
+    guidance_scale_2?: number;
     confirm_image_rights: boolean;
     project_id?: string | null;
   },
@@ -712,11 +792,29 @@ export async function createVideoI2VGeneration(
   const form = new FormData();
   form.append("image", payload.imageFile);
   form.append("prompt", payload.prompt);
+  if (payload.enhanced_prompt) {
+    form.append("enhanced_prompt", payload.enhanced_prompt);
+  }
   if (payload.negative_prompt) {
     form.append("negative_prompt", payload.negative_prompt);
   }
+  if (payload.engine) {
+    form.append("engine", payload.engine);
+  }
   form.append("duration_seconds", String(payload.duration_seconds));
   form.append("resolution", payload.resolution);
+  if (payload.aspect_ratio) {
+    form.append("aspect_ratio", payload.aspect_ratio);
+  }
+  if (payload.steps != null) {
+    form.append("steps", String(payload.steps));
+  }
+  if (payload.guidance_scale != null) {
+    form.append("guidance_scale", String(payload.guidance_scale));
+  }
+  if (payload.guidance_scale_2 != null) {
+    form.append("guidance_scale_2", String(payload.guidance_scale_2));
+  }
   form.append("confirm_image_rights", payload.confirm_image_rights ? "true" : "false");
   if (payload.project_id) {
     form.append("project_id", payload.project_id);
