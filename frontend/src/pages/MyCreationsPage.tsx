@@ -345,8 +345,8 @@ export function MyCreationsPage() {
       {/* Preview Modal */}
       {previewItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-3xl overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
+          <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl">
+            <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 px-5 py-3.5">
               <h3 className="text-sm font-semibold text-zinc-100">Creation Preview</h3>
               <button
                 type="button"
@@ -357,7 +357,7 @@ export function MyCreationsPage() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="max-h-[65vh] overflow-auto bg-black/60 p-4 text-center">
+            <div className="min-h-0 flex-1 overflow-auto bg-black/60 p-4 text-center">
               {previewItem.preview_url ? (
                 previewItem.media_type === "video" ? (
                   <video
@@ -378,7 +378,7 @@ export function MyCreationsPage() {
                 <p className="py-12 text-xs text-zinc-400">Preview unavailable</p>
               )}
             </div>
-            <div className="space-y-3 border-t border-zinc-800 p-5 text-xs">
+            <div className="shrink-0 space-y-3 border-t border-zinc-800 p-5 text-xs">
               <p className="text-zinc-200">{previewItem.prompt_snapshot}</p>
               {typeof previewItem.settings_snapshot?.normalized_prompt === "string" &&
                 previewItem.settings_snapshot.normalized_prompt !== previewItem.prompt_snapshot && (

@@ -723,7 +723,7 @@ export function VideoStudioPage() {
           {/* Model Engine Switcher: Wan 2.2 (Silent) vs LTX-2.3 (With Audio + 720p) */}
           <div className="space-y-1.5">
             <span className="block text-xs font-medium text-zinc-300">Video Model &amp; Sound</span>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <button
                 type="button"
                 onClick={() => {
@@ -1297,7 +1297,7 @@ export function VideoStudioPage() {
 
               {/* Credit Cost Preview */}
               <div className="rounded-xl border border-zinc-800 bg-zinc-950/80 px-4 py-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="text-xs font-medium text-zinc-200">Credit Cost Preview</p>
                     <p className="text-[11px] text-zinc-500">

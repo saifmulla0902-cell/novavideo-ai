@@ -25,43 +25,49 @@ const FEATURES = [
     icon: Video,
     title: "Text-to-Video & Image-to-Video",
     description:
-      "Queue real Wan-family ZeroGPU video generation jobs with verified durations, resolutions, and MP4 downloads.",
-    badge: "Phases 6–7 · Coming soon",
+      "Queue real Wan 2.2 (4s/6s/8s @ 480p, 5 ratios) and LTX-2.3 (4s @ 512p/720p/1024p Upscaled with native audio) ZeroGPU jobs with MP4 downloads.",
+    badge: "Live · Video Studio",
+    live: true,
   },
   {
     icon: Image,
     title: "Text-to-Image & AI Editing",
     description:
-      "Generate crisp stills via Cloudflare Workers AI FLUX models and refine assets with image-to-image workflows.",
-    badge: "Phases 5 & 7 · Coming soon",
+      "Generate crisp stills in 7 aspect ratios via FLUX.1 schnell & FLUX.2 klein on Cloudflare Workers AI and apply AI image-to-image edits.",
+    badge: "Live · Image Studio",
+    live: true,
   },
   {
     icon: Globe,
     title: "Multilingual Prompt Understanding",
     description:
-      "Write naturally in English, Hindi, Hinglish, Marathi, Arabic, Spanish, Japanese, and more with intent-preserving normalization.",
-    badge: "Phase 4–5 · Coming soon",
+      "Write naturally in English, Hindi, Hinglish, Marathi, Arabic, Spanish, Japanese, and more with action-preserving translation & motion enhancement.",
+    badge: "Live · 19+ Languages",
+    live: true,
   },
   {
     icon: Cloud,
     title: "Automatic Private Cloud Saving",
     description:
       "Every completed asset is saved automatically to private Supabase Storage with signed download URLs and default project linking.",
-    badge: "Phases 3 & 5 · Coming soon",
+    badge: "Live · Private Cloud",
+    live: true,
   },
   {
     icon: ShieldCheck,
     title: "Atomic Credits & Exact Refunds",
     description:
       "Backend-verified credit reservations, idempotency keys, and guaranteed automatic refunds when a GPU job fails or times out.",
-    badge: "Phase 4 · Coming soon",
+    badge: "Live · Credit Engine",
+    live: true,
   },
   {
     icon: Layers,
     title: "Projects & Scene Builder",
     description:
-      "Organize generated clips into projects, reorder sequences, apply basic start/end trims, without deleting shared media.",
-    badge: "Phase 7 · Coming soon",
+      "Organize generated clips into projects, reorder sequences, and preview combined timelines without deleting shared media (Clip Trim coming soon).",
+    badge: "Live · Trim Soon",
+    live: true,
   },
 ];
 
@@ -116,7 +122,7 @@ const FAQS = [
   {
     question: "How are my prompts and generated files stored?",
     answer:
-      "Once Phases 3–6 are active, outputs are stored in private Supabase Storage buckets accessed via short-lived signed URLs, subject to per-user free-tier storage caps with full delete control.",
+      "Completed outputs are saved automatically in private Supabase Storage buckets accessed via short-lived signed URLs, subject to per-user free-tier storage caps (50 MB) with full delete control.",
   },
 ];
 
@@ -249,7 +255,9 @@ export function LandingPage() {
                   <Film className="h-4 w-4 text-indigo-400" />
                   <span>Studio Pipeline Preview</span>
                 </div>
-                <ComingSoonBadge label="Phases 5–6" />
+                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                  Live Free Tier
+                </span>
               </div>
 
               <div className="mt-5 space-y-4">
@@ -288,7 +296,7 @@ export function LandingPage() {
                   </div>
                   <div className="rounded-xl border border-zinc-800 bg-zinc-950/80 p-3.5">
                     <span className="text-zinc-500">Video AI</span>
-                    <p className="mt-1 font-medium text-zinc-200">HF ZeroGPU (Wan)</p>
+                    <p className="mt-1 font-medium text-zinc-200">HF ZeroGPU (Wan + LTX)</p>
                   </div>
                 </div>
               </div>
@@ -322,7 +330,13 @@ export function LandingPage() {
                     <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-950 text-indigo-400">
                       <Icon className="h-5 w-5" />
                     </span>
-                    <ComingSoonBadge label={feature.badge} />
+                    {feature.live ? (
+                      <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                        {feature.badge}
+                      </span>
+                    ) : (
+                      <ComingSoonBadge label={feature.badge} />
+                    )}
                   </div>
                   <h3 className="mt-4 text-base font-semibold text-zinc-100">{feature.title}</h3>
                   <p className="mt-2 text-sm leading-relaxed text-zinc-400">
@@ -392,20 +406,20 @@ export function LandingPage() {
               </p>
               <ul className="mt-4 space-y-2 border-t border-zinc-800/80 pt-4 text-xs text-zinc-400">
                 <li className="flex justify-between">
-                  <span>4s (480p / 720p)</span>
-                  <span className="text-zinc-200">10 / 20 credits</span>
+                  <span>Wan 2.2 Silent (4s / 6s / 8s @ 480p)</span>
+                  <span className="text-zinc-200">10 / 15 / 20 credits</span>
                 </li>
                 <li className="flex justify-between">
-                  <span>6s (480p / 720p)</span>
-                  <span className="text-zinc-200">15 / 30 credits</span>
+                  <span>LTX-2.3 Audio (4s @ 480p / 512p)</span>
+                  <span className="text-zinc-200">15 credits</span>
                 </li>
                 <li className="flex justify-between">
-                  <span>8s (480p / 720p)</span>
-                  <span className="text-zinc-200">20 / 40 credits</span>
+                  <span>LTX-2.3 Audio (4s @ 720p / 1024p Upscaled)</span>
+                  <span className="text-zinc-200">20 credits</span>
                 </li>
               </ul>
               <p className="mt-3 text-[11px] text-zinc-500">
-                Only options supported by the connected ZeroGPU Space will be enabled in Phase 6.
+                All video jobs share the 300s/day ZeroGPU pool; options match connected Space capabilities.
               </p>
             </SurfaceCard>
 
@@ -419,20 +433,20 @@ export function LandingPage() {
               </p>
               <ul className="mt-4 space-y-2 border-t border-zinc-800/80 pt-4 text-xs text-zinc-400">
                 <li className="flex justify-between">
-                  <span>Standard generation</span>
+                  <span>Standard generation (7 aspect ratios)</span>
                   <span className="text-zinc-200">5 credits</span>
                 </li>
                 <li className="flex justify-between">
-                  <span>High-quality generation</span>
+                  <span>High-quality generation (1:1, 8 steps)</span>
                   <span className="text-zinc-200">10 credits</span>
                 </li>
                 <li className="flex justify-between">
-                  <span>Standard AI editing</span>
+                  <span>Image-to-Image AI editing (7 ratios)</span>
                   <span className="text-zinc-200">5 credits</span>
                 </li>
               </ul>
               <p className="mt-3 text-[11px] text-zinc-500">
-                Separate from the video wallet; activates with credit engine in Phases 4–5.
+                Separate from the video wallet; backed by Cloudflare Workers AI (10,000 Neurons/day).
               </p>
             </SurfaceCard>
           </div>

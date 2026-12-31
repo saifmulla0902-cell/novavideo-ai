@@ -6,7 +6,7 @@ import {
   type HealthResponse,
   type ReadinessResponse,
 } from "../lib/api";
-import { ComingSoonBadge, PageHeader, SurfaceCard } from "../components/ui";
+import { PageHeader, SurfaceCard } from "../components/ui";
 
 export function SettingsPage() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -57,7 +57,7 @@ export function SettingsPage() {
         }
       />
 
-      {/* Live Backend Health & Provider Readiness (Moved from Phase 1 home) */}
+      {/* Live Backend Health & Provider Readiness */}
       <SurfaceCard className="p-6">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-4">
           <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
@@ -110,7 +110,15 @@ export function SettingsPage() {
               <p className="mt-3 text-sm text-zinc-400">Checking /api/v1/system/readiness...</p>
             ) : readiness ? (
               <div className="mt-3 space-y-2.5 text-sm">
-                <p className="text-amber-300">{readiness.provider_message}</p>
+                <p
+                  className={
+                    readiness.image_provider_configured && readiness.video_provider_configured
+                      ? "text-emerald-300"
+                      : "text-amber-300"
+                  }
+                >
+                  {readiness.provider_message}
+                </p>
                 <ul className="space-y-1.5 text-xs text-zinc-400">
                   <li className="flex justify-between">
                     <span>Supabase DB</span>
@@ -147,7 +155,7 @@ export function SettingsPage() {
         </div>
       </SurfaceCard>
 
-      {/* Upcoming Workspace Settings (Disabled) */}
+      {/* Active Workspace Guardrails */}
       <div className="grid gap-4 md:grid-cols-3">
         <SurfaceCard className="p-5">
           <div className="flex items-center justify-between">
@@ -155,11 +163,13 @@ export function SettingsPage() {
               <Globe className="h-4 w-4 text-indigo-400" />
               Prompt Language
             </span>
-            <ComingSoonBadge label="Phase 4" />
+            <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+              Active
+            </span>
           </div>
           <p className="mt-2 text-xs text-zinc-400">
-            Automatic language detection and internal prompt normalization activate with prompt
-            APIs in Phase 4.
+            Automatic language detection (English, Hindi, Hinglish, and 16+ languages) with
+            action-preserving internal English normalization.
           </p>
         </SurfaceCard>
 
@@ -169,10 +179,13 @@ export function SettingsPage() {
               <HardDrive className="h-4 w-4 text-indigo-400" />
               Storage Quota
             </span>
-            <ComingSoonBadge label="Phases 3 & 5" />
+            <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+              Active
+            </span>
           </div>
           <p className="mt-2 text-xs text-zinc-400">
-            Manage your private storage usage (50 MB per-user cap on Supabase Free 1 GB tier).
+            Private cloud media saved via signed URLs (50 MB per-user cap protecting the 1 GB
+            Supabase Free bucket).
           </p>
         </SurfaceCard>
 
@@ -182,10 +195,12 @@ export function SettingsPage() {
               <Shield className="h-4 w-4 text-indigo-400" />
               Safety &amp; Moderation
             </span>
-            <ComingSoonBadge label="Phase 5" />
+            <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+              Active
+            </span>
           </div>
           <p className="mt-2 text-xs text-zinc-400">
-            Prompts and uploaded images are moderated before generation using free safety tools.
+            Fail-closed text and uploaded-image moderation runs before credits are deducted.
           </p>
         </SurfaceCard>
       </div>

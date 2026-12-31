@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
+from app.core.rate_limit import enforce_auth_sync_rate_limit
 from app.core.security import AuthenticatedUser, get_current_user
 from app.db.session import get_db
 from app.schemas.auth import AuthSyncResponse, AuthUserStateResponse
@@ -18,7 +19,11 @@ def read_auth_me(
     return get_authenticated_user_state(db, current_user.user_id)
 
 
-@router.post("/sync", response_model=AuthSyncResponse)
+@router.post(
+    "/sync",
+    response_model=AuthSyncResponse,
+    dependencies=[Depends(enforce_auth_sync_rate_limit)],
+)
 def sync_auth_user(
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),

@@ -1,5 +1,6 @@
+import { Link } from "react-router";
 import { AlertCircle, Clock, Coins, Flag, Globe, HardDrive, ShieldCheck } from "lucide-react";
-import { DisabledActionButton, PageHeader, SurfaceCard } from "../components/ui";
+import { PageHeader, SurfaceCard } from "../components/ui";
 
 const TOPICS = [
   {
@@ -15,7 +16,7 @@ const TOPICS = [
   {
     icon: Globe,
     title: "Multilingual Prompt Understanding",
-    body: "Starting in Phases 4–5, NovaVideo AI detects the input language (English, Hindi, Hinglish, Marathi, Gujarati, Bengali, Tamil, Telugu, Kannada, Malayalam, Punjabi, Urdu, Arabic, Spanish, French, German, Japanese, Korean, Chinese, and more), preserves your original prompt, and normalizes internally without altering creative intent.",
+    body: "NovaVideo AI detects the input language (English, Hindi, Hinglish, Marathi, Gujarati, Bengali, Tamil, Telugu, Kannada, Malayalam, Punjabi, Urdu, Arabic, Spanish, French, German, Japanese, Korean, Chinese, and more), preserves your original prompt, and translates accurately without altering creative actions or camera movement.",
   },
   {
     icon: HardDrive,
@@ -41,7 +42,15 @@ export function HelpCenterPage() {
         eyebrow="Documentation"
         title="Help Center"
         description="Transparent rules for free-tier limits, credit mechanics, multilingual prompts, queue timing, and safety moderation."
-        actions={<DisabledActionButton label="Report Media" icon={Flag} />}
+        actions={
+          <Link
+            to="/app/creations"
+            className="inline-flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700"
+          >
+            <Flag className="h-3.5 w-3.5 text-amber-400" />
+            <span>Report Media in My Creations</span>
+          </Link>
+        }
       />
 
       <div className="grid gap-4 md:grid-cols-2">

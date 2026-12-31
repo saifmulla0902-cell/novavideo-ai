@@ -483,7 +483,7 @@ export function ImageStudioPage() {
           )}
 
             <div>
-              <div className="mb-1.5 flex items-center justify-between">
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                 <label htmlFor="image-prompt" className="text-xs font-medium text-zinc-300">
                   {mode === "i2i" ? "Edit Instruction Prompt" : "Prompt Input"}
                 </label>
@@ -680,7 +680,7 @@ export function ImageStudioPage() {
 
               {/* Quote Box */}
               <div className="rounded-xl border border-zinc-800 bg-zinc-950/80 px-4 py-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="text-xs font-medium text-zinc-200">Credit Cost Preview</p>
                     <p className="text-[11px] text-zinc-500">

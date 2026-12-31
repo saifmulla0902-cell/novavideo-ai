@@ -15,6 +15,7 @@ from fastapi import (
 )
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.rate_limit import enforce_generation_rate_limit
 from app.core.security import AuthenticatedUser, get_current_user
 from app.db.session import get_db
 from app.providers.base import MAX_UPLOAD_IMAGE_BYTES, ImageProvider, VideoProvider
@@ -126,6 +127,7 @@ def video_i2v_capabilities(
     "/image",
     response_model=GenerationCreateResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(enforce_generation_rate_limit)],
 )
 def create_image_generation(
     payload: ImageGenerationRequest,
@@ -161,6 +163,7 @@ def create_image_generation(
     "/image-edit",
     response_model=GenerationCreateResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(enforce_generation_rate_limit)],
 )
 async def create_image_edit_generation(
     background_tasks: BackgroundTasks,
@@ -215,6 +218,7 @@ async def create_image_edit_generation(
     "/video",
     response_model=GenerationCreateResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(enforce_generation_rate_limit)],
 )
 def create_video_generation(
     payload: VideoGenerationRequest,
@@ -258,6 +262,7 @@ def create_video_generation(
     "/video-i2v",
     response_model=GenerationCreateResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(enforce_generation_rate_limit)],
 )
 async def create_video_i2v_generation(
     background_tasks: BackgroundTasks,

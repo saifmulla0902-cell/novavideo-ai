@@ -116,7 +116,13 @@
 - [x] Run isolated tests (`backend/tests/test_video_ltx.py`, `59 passed, 1 skipped` total) and `npm run build` (`2.80s`), and verify 1 real `720p` LTX-2.3 audio video generation live (confirmed by user)
 
 ## Phase 9: Testing, Bug Fixes, Documentation
-- [ ] Pending
+- [x] Audit & harden backend routes: add per-user burst rate limiting (`backend/app/core/rate_limit.py`) on generation, prompt, and sync routes alongside daily/neuron/ZeroGPU quotas
+- [x] Fix frontend stale phase badges & disabled actions (`LandingPage.tsx`, `SettingsPage.tsx`, `HelpCenterPage.tsx`) and mobile layout overflow/modal scrolling (`VideoStudioPage.tsx`, `ImageStudioPage.tsx`, `MyCreationsPage.tsx`)
+- [x] Expand isolated audit test suite (`backend/tests/test_phase9_audit.py`: all 7 T2I & 7 Image Edit ratios, cross-user ownership isolation, history filters, signed PNG/MP4 downloads, delete quota reclaim, upload validation, moderation, LTX Space down/quota/timeout refund, burst 429 rate limits, and source secret scan; `0` real AI calls)
+- [x] Rewrite root `README.md` with complete features, Mermaid architecture diagram, tech stack, setup, free-tier limits, known limitations, model licenses, and placeholders for screenshots, live link, and demo video
+- [x] Run final full isolated `pytest -v` (`66 passed` incl. live PostgreSQL RLS) & `npm run build` (`✓ built in 2.81s`), and confirm zero `.env` files tracked via `git ls-files "*env*"`
+- [x] Verify git commit history secret scan (`0` `.env` files and `0` real token/DB-password matches across all commits via `git log --all`)
+- [ ] Optional live mobile `375px` browser check, local Phase 9 commit (no push), and user approval for Phase 10
 
 ## Phase 10: Free Deployment Instructions
 - [ ] Pending

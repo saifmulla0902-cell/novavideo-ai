@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.core.rate_limit import enforce_prompt_rate_limit
 from app.core.security import AuthenticatedUser, get_current_user
 from app.db.session import get_db
 from app.providers.base import ProviderExecutionError, ProviderQuotaError
@@ -89,7 +90,11 @@ def list_supported_languages() -> SupportedLanguagesResponse:
     return SupportedLanguagesResponse(languages=get_supported_languages())
 
 
-@router.post("/prompts/analyze", response_model=PromptAnalysisResponse)
+@router.post(
+    "/prompts/analyze",
+    response_model=PromptAnalysisResponse,
+    dependencies=[Depends(enforce_prompt_rate_limit)],
+)
 def analyze_prompt(
     payload: PromptRequest,
     _current_user: AuthenticatedUser = Depends(get_current_user),
@@ -100,7 +105,11 @@ def analyze_prompt(
     return _analyze_impl(payload, ai_client, db=db)
 
 
-@router.post("/prompts/normalize", response_model=PromptAnalysisResponse)
+@router.post(
+    "/prompts/normalize",
+    response_model=PromptAnalysisResponse,
+    dependencies=[Depends(enforce_prompt_rate_limit)],
+)
 def normalize_prompt_endpoint(
     payload: PromptRequest,
     _current_user: AuthenticatedUser = Depends(get_current_user),
@@ -111,7 +120,11 @@ def normalize_prompt_endpoint(
     return _analyze_impl(payload, ai_client, db=db)
 
 
-@router.post("/prompts/enhance", response_model=PromptEnhanceResponse)
+@router.post(
+    "/prompts/enhance",
+    response_model=PromptEnhanceResponse,
+    dependencies=[Depends(enforce_prompt_rate_limit)],
+)
 def enhance_prompt_endpoint(
     payload: PromptEnhanceRequest,
     _current_user: AuthenticatedUser = Depends(get_current_user),
