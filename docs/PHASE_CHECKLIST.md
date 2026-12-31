@@ -122,7 +122,14 @@
 - [x] Rewrite root `README.md` with complete features, Mermaid architecture diagram, tech stack, setup, free-tier limits, known limitations, model licenses, and placeholders for screenshots, live link, and demo video
 - [x] Run final full isolated `pytest -v` (`66 passed` incl. live PostgreSQL RLS) & `npm run build` (`✓ built in 2.81s`), and confirm zero `.env` files tracked via `git ls-files "*env*"`
 - [x] Verify git commit history secret scan (`0` `.env` files and `0` real token/DB-password matches across all commits via `git log --all`)
-- [ ] Optional live mobile `375px` browser check, local Phase 9 commit (no push), and user approval for Phase 10
+- [x] Commit Phase 9 locally (`7afd2c4`) and obtain user approval for Phase 10 (`live mobile 375px` remains optional/user-side check)
 
 ## Phase 10: Free Deployment Instructions
-- [ ] Pending
+- [x] Step 1 — Pre-deploy verification on `HEAD`: clean git status, `git ls-files "*env*"` (`0` `.env`), history secret scan (`0` matches), `66 passed` (`pytest -v` incl. live Postgres RLS), `npm run build` (`2.73s`)
+- [x] Step 2 — GitHub repository created & pushed (`saifmulla0902-cell/novavideo-ai`, `main` tracking, `.env` excluded)
+- [x] Step 3 — Backend deployed on Render Free (`https://novavideo-ai-tivc.onrender.com`): `render.yaml`, `.python-version` (`3.13.5`), `ffmpeg` verified (`/usr/bin/ffmpeg` + `imageio-ffmpeg`), `alembic upgrade head` in start command, `--workers 1`, bounded rate limiter, `512 MB` RAM / sleep recovery audit, `/api/v1/health` (`ok`, `production`) & `/api/v1/system/readiness` (all `True`)
+- [x] Step 4 — Frontend deployed on Vercel Hobby (`frontend/vercel.json` SPA rewrite, `Root Directory: frontend`, public `VITE_*` vars only)
+- [x] Step 5 — Connected live origin & auth: Vercel `VITE_API_BASE_URL`, Render `FRONTEND_ORIGINS` (`https://novavideo-ai-orpin.vercel.app`), Supabase `Site URL` + `/auth/callback`
+- [x] Step 6 — Google Auth Platform moved from `Testing` to `In production` (`Branding` configured & published)
+- [x] Step 7 — Live site checklist completed / confirmed by user (`done`)
+- [ ] Step 8 — Update `README.md` with live links, limits, and known limitations, run final check (`test_phase9_no_hardcoded_secrets_in_repository_code` + `.env` guard), commit, and push to `origin main`
