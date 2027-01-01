@@ -308,7 +308,7 @@ def test_admin_overview_users_jobs_credit_ledger_and_settings(admin_ctx) -> None
     assert ov["total_images"] == 1
     assert ov["total_videos"] == 0
     assert ov["total_storage_used_bytes"] == 4096
-    assert ov["daily_video_limit"] == 5
+    assert ov["daily_video_limit"] == 15
     assert ov["daily_image_limit"] == 100
     assert len(ov["providers"]) == 3
 
@@ -368,7 +368,7 @@ def test_admin_overview_users_jobs_credit_ledger_and_settings(admin_ctx) -> None
     # 5. Pricing & daily limit updates reflect immediately
     settings_res = client.get("/api/v1/admin/settings", headers=admin_headers)
     assert settings_res.status_code == 200
-    assert settings_res.json()["limits"]["daily_video_generation_limit"] == 5
+    assert settings_res.json()["limits"]["daily_video_generation_limit"] == 15
 
     upd_price = client.patch(
         "/api/v1/admin/pricing/image_standard",

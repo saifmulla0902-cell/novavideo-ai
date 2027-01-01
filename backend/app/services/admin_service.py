@@ -161,8 +161,8 @@ def get_admin_overview(
                 else ("Ready (Idle)" if vid_configured else "Unconfigured")
             ),
             detail=(
-                f"ZeroGPU queue worker concurrency=1 across Wan 2.2 (T2V/I2V 480p, 6s/8s) "
-                f"& LTX-2.3 (4s Audio, 512p/720p/1024p Upscaled) sharing {daily_hf_gpu_seconds_limit}s/day budget."
+                f"ZeroGPU queue worker concurrency=1 across Wan 2.2 (T2V/I2V 480p, 3s/4s/6s/8s) "
+                f"& LTX-2.3 (2s/3s/4s Audio, 512p/720p/1024p Upscaled) sharing {daily_hf_gpu_seconds_limit}s/day budget."
                 if vid_configured
                 else "Missing HF_TOKEN or HF_VIDEO_SPACE."
             ),

@@ -45,7 +45,7 @@ export function CreditsPage() {
   // Quote tester state
   const [quoteMediaType, setQuoteMediaType] = useState<"image" | "video">("video");
   const [quoteEngine, setQuoteEngine] = useState<"wan" | "ltx">("wan");
-  const [quoteDuration, setQuoteDuration] = useState<4 | 6 | 8>(4);
+  const [quoteDuration, setQuoteDuration] = useState<2 | 3 | 4 | 6 | 8>(4);
   const [quoteResolution, setQuoteResolution] = useState<
     "480p" | "512p" | "720p" | "1024p_upscaled"
   >("480p");
@@ -106,7 +106,7 @@ export function CreditsPage() {
           ? {
               media_type: "video",
               engine: quoteEngine,
-              duration_seconds: quoteEngine === "ltx" ? 4 : quoteDuration,
+              duration_seconds: quoteDuration,
               resolution: quoteResolution,
             }
           : {
@@ -328,9 +328,10 @@ export function CreditsPage() {
                   const nextEngine = e.target.value as "wan" | "ltx";
                   setQuoteEngine(nextEngine);
                   if (nextEngine === "ltx") {
-                    setQuoteDuration(4);
+                    setQuoteDuration((prev) => ([2, 3, 4].includes(prev) ? prev : 4));
                     setQuoteResolution("720p");
                   } else {
+                    setQuoteDuration((prev) => (prev === 2 ? 3 : prev));
                     setQuoteResolution("480p");
                   }
                 }}
@@ -341,12 +342,13 @@ export function CreditsPage() {
                 <option value="ltx">LTX-2.3 (Audio)</option>
               </select>
               <select
-                value={quoteEngine === "ltx" ? 4 : quoteDuration}
-                disabled={quoteEngine === "ltx"}
-                onChange={(e) => setQuoteDuration(Number(e.target.value) as 4 | 6 | 8)}
+                value={quoteDuration}
+                onChange={(e) => setQuoteDuration(Number(e.target.value) as 2 | 3 | 4 | 6 | 8)}
                 aria-label="Quote duration"
-                className="rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 disabled:opacity-60"
+                className="rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-200"
               >
+                {quoteEngine === "ltx" && <option value={2}>2 seconds (Fast)</option>}
+                <option value={3}>3 seconds (Fast)</option>
                 <option value={4}>4 seconds</option>
                 {quoteEngine === "wan" && <option value={6}>6 seconds</option>}
                 {quoteEngine === "wan" && <option value={8}>8 seconds</option>}
@@ -363,9 +365,9 @@ export function CreditsPage() {
               >
                 {quoteEngine === "ltx" ? (
                   <>
-                    <option value="512p">480p / 512p (15 cr · Audio)</option>
-                    <option value="720p">720p (20 cr · Audio)</option>
-                    <option value="1024p_upscaled">1024p (Upscaled) (20 cr · 1:1/3:2/2:3)</option>
+                    <option value="512p">480p / 512p (8–15 cr · Audio)</option>
+                    <option value="720p">720p (12–20 cr · Audio)</option>
+                    <option value="1024p_upscaled">1024p (Upscaled) (14–20 cr · 1:1/3:2/2:3)</option>
                   </>
                 ) : (
                   <option value="480p">480p (Wan Silent)</option>

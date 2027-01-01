@@ -58,6 +58,8 @@ class VideoEngineCapabilitiesOut(BaseModel):
     estimated_gpu_seconds: int
     gpu_seconds_by_resolution: dict[str, int] = {}
     credit_cost_by_resolution: dict[str, int] = {}
+    gpu_seconds_by_duration: dict[str, dict[str, int]] = {}
+    credit_costs_by_duration: dict[str, dict[str, int]] = {}
 
 
 class VideoCapabilitiesResponse(BaseModel):
@@ -79,7 +81,7 @@ class VideoCapabilitiesResponse(BaseModel):
     default_steps: int = 4
     max_steps: int = 8
     default_guidance_scale: float = 1.0
-    default_guidance_scale_2: float = 2.0
+    default_guidance_scale_2: float = 1.0
     storage_used_bytes: int
     storage_cap_bytes: int
     ltx: VideoEngineCapabilitiesOut | None = None
@@ -106,7 +108,7 @@ class VideoI2VCapabilitiesResponse(BaseModel):
     default_steps: int = 4
     max_steps: int = 8
     default_guidance_scale: float = 1.0
-    default_guidance_scale_2: float = 3.0
+    default_guidance_scale_2: float = 1.0
     cf_neurons_used: int
     cf_neurons_limit: int
     storage_used_bytes: int

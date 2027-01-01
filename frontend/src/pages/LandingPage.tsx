@@ -25,7 +25,7 @@ const FEATURES = [
     icon: Video,
     title: "Text-to-Video & Image-to-Video",
     description:
-      "Queue real Wan 2.2 (4s/6s/8s @ 480p, 5 ratios) and LTX-2.3 (4s @ 512p/720p/1024p Upscaled with native audio) ZeroGPU jobs with MP4 downloads.",
+      "Queue real Wan 2.2 (3s–8s @ 480p, 5 ratios) and LTX-2.3 (2s–4s @ 512p/720p/1024p Upscaled with native audio) ZeroGPU jobs with MP4 downloads.",
     badge: "Live · Video Studio",
     live: true,
   },
@@ -406,16 +406,16 @@ export function LandingPage() {
               </p>
               <ul className="mt-4 space-y-2 border-t border-zinc-800/80 pt-4 text-xs text-zinc-400">
                 <li className="flex justify-between">
-                  <span>Wan 2.2 Silent (4s / 6s / 8s @ 480p)</span>
-                  <span className="text-zinc-200">10 / 15 / 20 credits</span>
+                  <span>Wan 2.2 Silent (3s / 4s / 6s / 8s @ 480p)</span>
+                  <span className="text-zinc-200">8 / 10 / 15 / 20 credits</span>
                 </li>
                 <li className="flex justify-between">
-                  <span>LTX-2.3 Audio (4s @ 480p / 512p)</span>
-                  <span className="text-zinc-200">15 credits</span>
+                  <span>LTX-2.3 Audio (2s / 3s / 4s @ 512p)</span>
+                  <span className="text-zinc-200">8 / 12 / 15 credits</span>
                 </li>
                 <li className="flex justify-between">
-                  <span>LTX-2.3 Audio (4s @ 720p / 1024p Upscaled)</span>
-                  <span className="text-zinc-200">20 credits</span>
+                  <span>LTX-2.3 Audio (720p / 1024p Upscaled)</span>
+                  <span className="text-zinc-200">12–20 credits</span>
                 </li>
               </ul>
               <p className="mt-3 text-[11px] text-zinc-500">

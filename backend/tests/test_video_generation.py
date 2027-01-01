@@ -15,7 +15,7 @@ from sqlalchemy.orm import sessionmaker
 from app.api.v1.prompts import get_prompt_ai_client
 from app.core.config import Settings, get_settings
 from app.db.base import Base
-from app.db.models import CreditLedger, CreditWallet, GenerationJob
+from app.db.models import CreditLedger, CreditWallet, GenerationJob, SystemSetting
 from app.db.session import get_db
 from app.main import create_app
 from app.providers.base import (
@@ -392,7 +392,8 @@ def test_video_capabilities_unconfigured_and_unsupported_options(phase6_ctx) -> 
     assert data["supported_durations"] == [4]
     assert data["supported_resolutions"] == ["480p"]
     assert data["supported_aspect_ratios"] == ["16:9", "9:16", "1:1", "4:3", "3:4"]
-    assert data["daily_video_limit"] == 5
+    assert data["daily_video_limit"] == 15
+    assert data["default_guidance_scale_2"] == 1.0
 
     # Unsupported duration / resolution / ratio rejected cleanly
     for bad_body in (
@@ -637,6 +638,14 @@ def test_video_provider_runs_one_job_at_a_time(phase6_ctx) -> None:
 
 def test_video_app_wide_limit_5_and_cancel_timeout_recovery(phase6_ctx) -> None:
     client, SessionLocal, _, _, _, app = phase6_ctx
+    with SessionLocal() as db:
+        lim_row = db.scalar(
+            select(SystemSetting).where(SystemSetting.setting_key == "daily_video_generation_limit")
+        )
+        assert lim_row is not None
+        lim_row.value_json = {"limit": 5}
+        db.commit()
+
     _, tok_a = _sync_user(client, "vlim1@example.com")
     _, tok_b = _sync_user(client, "vlim2@example.com")
     uid_c, tok_c = _sync_user(client, "vlim3@example.com")
@@ -875,6 +884,7 @@ def test_huggingface_provider_forwards_steps_and_clamps_guidance_bounds(tmp_path
 
         def submit(self, **kwargs):
             captured_submit.update(kwargs)
+            out_file.write_bytes(make_valid_mp4_bytes(4096))
             return BoundedGradioJob()
 
     settings = Settings(
@@ -887,6 +897,23 @@ def test_huggingface_provider_forwards_steps_and_clamps_guidance_bounds(tmp_path
         http_client=running_http,
         gradio_client_factory=lambda _s, _t: BoundedGradioClient(),
     )
+    caps = provider.capabilities()
+    assert caps.supported_durations == (3, 4)
+    assert caps.default_guidance_scale_2 == 1.0
+
+    # Default 3s request uses guidance_scale_2=1.0 (avoiding 2.2x ZeroGPU CFG multiplier)
+    provider.generate_video(
+        VideoGenerationInput(
+            original_prompt="Short wave",
+            normalized_prompt="Short wave",
+            duration_seconds=3,
+            resolution="480p",
+            aspect_ratio="16:9",
+        )
+    )
+    assert captured_submit["duration_seconds"] == 3.0
+    assert captured_submit["guidance_scale_2"] == 1.0
+
     res = provider.generate_video(
         VideoGenerationInput(
             original_prompt="Elephants walking in slow falling rain",

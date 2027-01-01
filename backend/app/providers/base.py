@@ -105,7 +105,7 @@ class VideoCapabilities:
     default_steps: int = 4
     max_steps: int = 8
     default_guidance_scale: float = 1.0
-    default_guidance_scale_2: float = 2.0
+    default_guidance_scale_2: float = 1.0
     supports_audio: bool = False
     supports_steps: bool = True
     supports_guidance: bool = True
@@ -123,7 +123,7 @@ class VideoGenerationInput:
     source_image_path: str | None = None
     steps: int = 4
     guidance_scale: float = 1.0
-    guidance_scale_2: float = 2.0
+    guidance_scale_2: float = 1.0
     include_audio: bool = False
 
 

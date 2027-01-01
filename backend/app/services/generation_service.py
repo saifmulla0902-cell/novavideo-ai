@@ -45,6 +45,7 @@ from app.providers.huggingface import (
     HuggingFaceLTXVideoProvider,
     HuggingFaceWanI2VProvider,
     HuggingFaceWanVideoProvider,
+    estimate_ltx_gpu_seconds,
     predict_ltx_aspect_ratio_from_dims,
 )
 from app.schemas.credits import QuoteRequest
@@ -252,32 +253,41 @@ def _build_ltx_engine_capabilities(
         return None
     caps = ltx_video_provider.i2v_capabilities() if is_i2v else ltx_video_provider.capabilities()
     configured = ltx_video_provider.is_configured() and (vision_configured if is_i2v else True)
+    ltx_keys = [
+        f"video_{dur}s_{res}_audio"
+        for dur in (2, 3, 4)
+        for res in ("512p", "720p", "1024p_upscaled")
+    ]
     ensure_missing_default_pricing(db)
     rows = {
         row.setting_key: row
         for row in db.scalars(
             select(PricingSetting).where(
-                PricingSetting.setting_key.in_(
-                    (
-                        "video_4s_512p_audio",
-                        "video_4s_720p_audio",
-                        "video_4s_1024p_upscaled_audio",
-                    )
-                ),
+                PricingSetting.setting_key.in_(ltx_keys),
                 PricingSetting.is_active.is_(True),
             )
         )
     }
-    cost_map: dict[str, int] = {}
-    if "video_4s_512p_audio" in rows:
-        cost_map["512p"] = int(rows["video_4s_512p_audio"].credit_cost)
-    if "video_4s_720p_audio" in rows:
-        cost_map["720p"] = int(rows["video_4s_720p_audio"].credit_cost)
-    if "video_4s_1024p_upscaled_audio" in rows:
-        cost_map["1024p_upscaled"] = int(rows["video_4s_1024p_upscaled_audio"].credit_cost)
+    credit_costs_by_duration: dict[str, dict[str, int]] = {}
+    gpu_seconds_by_duration: dict[str, dict[str, int]] = {}
+    for dur in caps.supported_durations:
+        res_costs: dict[str, int] = {}
+        res_gpus: dict[str, int] = {}
+        for res_key in ("512p", "720p", "1024p_upscaled"):
+            pricing_row = rows.get(f"video_{dur}s_{res_key}_audio")
+            if pricing_row is not None:
+                res_costs[res_key] = int(pricing_row.credit_cost)
+            res_gpus[res_key] = estimate_ltx_gpu_seconds(dur, res_key)
+        credit_costs_by_duration[str(dur)] = res_costs
+        gpu_seconds_by_duration[str(dur)] = res_gpus
+
+    cost_map: dict[str, int] = dict(credit_costs_by_duration.get("4", {}))
 
     if configured:
-        msg = f"Hugging Face ZeroGPU Space ({caps.model_id}) with native audio & 720p is ready."
+        msg = (
+            f"Hugging Face ZeroGPU Space ({caps.model_id}) with native audio "
+            "(2s/3s/4s & 512p/720p/1024p) is ready."
+        )
     elif is_i2v and not vision_configured:
         msg = "Uploaded image safety check is unavailable. Configure Cloudflare vision safety first."
     else:
@@ -307,11 +317,13 @@ def _build_ltx_engine_capabilities(
         max_prompt_length=caps.max_prompt_length,
         estimated_gpu_seconds=caps.estimated_gpu_seconds,
         gpu_seconds_by_resolution={
-            "512p": HF_GPU_SECONDS_ESTIMATE["ltx_512p"],
-            "720p": HF_GPU_SECONDS_ESTIMATE["ltx_720p"],
-            "1024p_upscaled": HF_GPU_SECONDS_ESTIMATE["ltx_1024p_upscaled"],
+            "512p": estimate_ltx_gpu_seconds(4, "512p"),
+            "720p": estimate_ltx_gpu_seconds(4, "720p"),
+            "1024p_upscaled": estimate_ltx_gpu_seconds(4, "1024p_upscaled"),
         },
         credit_cost_by_resolution=cost_map,
+        gpu_seconds_by_duration=gpu_seconds_by_duration,
+        credit_costs_by_duration=credit_costs_by_duration,
     )
 
 
@@ -1073,7 +1085,9 @@ def submit_video_generation(
                     [3, 3]
                     if (engine == "wan" and payload.duration_seconds == 6)
                     else (
-                        [4, 4] if (engine == "wan" and payload.duration_seconds == 8) else [4]
+                        [4, 4]
+                        if (engine == "wan" and payload.duration_seconds == 8)
+                        else [payload.duration_seconds]
                     )
                 ),
             }
@@ -1850,7 +1864,11 @@ def submit_video_i2v_generation(
                 "subclip_durations": (
                     [3, 3]
                     if (engine == "wan" and duration_seconds == 6)
-                    else ([4, 4] if (engine == "wan" and duration_seconds == 8) else [4])
+                    else (
+                        [4, 4]
+                        if (engine == "wan" and duration_seconds == 8)
+                        else [duration_seconds]
+                    )
                 ),
             }
             job.updated_at = datetime.now(timezone.utc)
@@ -2115,7 +2133,11 @@ def _execute_chained_second_clip_and_join(
         settings_dict = job.settings_json or {}
         steps = int(settings_dict.get("steps") or 4)
         guidance_scale = float(settings_dict.get("guidance_scale") or 1.0)
-        guidance_scale_2 = float(settings_dict.get("guidance_scale_2") or 3.0)
+        guidance_scale_2 = float(
+            settings_dict["guidance_scale_2"]
+            if settings_dict.get("guidance_scale_2") is not None
+            else 1.0
+        )
 
         clip2_start = time.monotonic()
         clip2_output = video_i2v_provider.generate_image_to_video(
@@ -2178,7 +2200,7 @@ def process_video_generation_job(
 ) -> None:
     """
     Execute a queued Text-to-Video job strictly one provider job at a time via
-    _VIDEO_PROVIDER_LOCK (supporting Wan 4s/6s/8s and LTX-2.3 4s w/ native audio).
+    _VIDEO_PROVIDER_LOCK (supporting Wan 3s/4s/6s/8s and LTX-2.3 2s/3s/4s w/ native audio).
     """
 
     def _exec(
@@ -2194,7 +2216,11 @@ def process_video_generation_job(
         aspect_ratio = str(settings_dict.get("aspect_ratio") or "16:9")
         steps = int(settings_dict.get("steps") or 4)
         guidance_scale = float(settings_dict.get("guidance_scale") or 1.0)
-        guidance_scale_2 = float(settings_dict.get("guidance_scale_2") or 2.0)
+        guidance_scale_2 = float(
+            settings_dict["guidance_scale_2"]
+            if settings_dict.get("guidance_scale_2") is not None
+            else 1.0
+        )
 
         active_provider = (
             ltx_video_provider
@@ -2261,7 +2287,7 @@ def process_video_i2v_generation_job(
 ) -> None:
     """
     Execute a queued Image-to-Video job strictly one provider job at a time via
-    _VIDEO_PROVIDER_LOCK (supporting Wan 4s/6s/8s and LTX-2.3 4s w/ native audio).
+    _VIDEO_PROVIDER_LOCK (supporting Wan 3s/4s/6s/8s and LTX-2.3 2s/3s/4s w/ native audio).
     """
 
     def _exec(
@@ -2277,7 +2303,11 @@ def process_video_i2v_generation_job(
         aspect_ratio = str(settings_dict.get("aspect_ratio") or "16:9")
         steps = int(settings_dict.get("steps") or 4)
         guidance_scale = float(settings_dict.get("guidance_scale") or 1.0)
-        guidance_scale_2 = float(settings_dict.get("guidance_scale_2") or 3.0)
+        guidance_scale_2 = float(
+            settings_dict["guidance_scale_2"]
+            if settings_dict.get("guidance_scale_2") is not None
+            else 1.0
+        )
 
         active_provider = (
             ltx_video_provider

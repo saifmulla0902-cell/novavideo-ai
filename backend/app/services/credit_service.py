@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.models import CreditLedger, CreditWallet, GenerationJob, PricingSetting, SystemSetting
+from app.providers.huggingface import estimate_ltx_gpu_seconds
 from app.schemas.auth import WalletOut
 from app.schemas.credits import (
     AppDailyUsageOut,
@@ -138,6 +139,85 @@ DEFAULT_PRICING_SEED: list[dict] = [
             "audio": True,
         },
     },
+    {
+        "id": uuid.UUID("11111111-1111-4111-8111-111111111113"),
+        "setting_key": "video_3s_480p",
+        "media_type": "video",
+        "credit_cost": 8,
+        "spec_json": {"duration_seconds": 3, "resolution": "480p"},
+    },
+    {
+        "id": uuid.UUID("11111111-1111-4111-8111-111111111114"),
+        "setting_key": "video_2s_512p_audio",
+        "media_type": "video",
+        "credit_cost": 8,
+        "spec_json": {
+            "duration_seconds": 2,
+            "resolution": "512p",
+            "engine": "ltx",
+            "audio": True,
+        },
+    },
+    {
+        "id": uuid.UUID("11111111-1111-4111-8111-111111111115"),
+        "setting_key": "video_2s_720p_audio",
+        "media_type": "video",
+        "credit_cost": 12,
+        "spec_json": {
+            "duration_seconds": 2,
+            "resolution": "720p",
+            "engine": "ltx",
+            "audio": True,
+        },
+    },
+    {
+        "id": uuid.UUID("11111111-1111-4111-8111-111111111116"),
+        "setting_key": "video_2s_1024p_upscaled_audio",
+        "media_type": "video",
+        "credit_cost": 14,
+        "spec_json": {
+            "duration_seconds": 2,
+            "resolution": "1024p_upscaled",
+            "engine": "ltx",
+            "audio": True,
+        },
+    },
+    {
+        "id": uuid.UUID("11111111-1111-4111-8111-111111111117"),
+        "setting_key": "video_3s_512p_audio",
+        "media_type": "video",
+        "credit_cost": 12,
+        "spec_json": {
+            "duration_seconds": 3,
+            "resolution": "512p",
+            "engine": "ltx",
+            "audio": True,
+        },
+    },
+    {
+        "id": uuid.UUID("11111111-1111-4111-8111-111111111118"),
+        "setting_key": "video_3s_720p_audio",
+        "media_type": "video",
+        "credit_cost": 16,
+        "spec_json": {
+            "duration_seconds": 3,
+            "resolution": "720p",
+            "engine": "ltx",
+            "audio": True,
+        },
+    },
+    {
+        "id": uuid.UUID("11111111-1111-4111-8111-111111111119"),
+        "setting_key": "video_3s_1024p_upscaled_audio",
+        "media_type": "video",
+        "credit_cost": 18,
+        "spec_json": {
+            "duration_seconds": 3,
+            "resolution": "1024p_upscaled",
+            "engine": "ltx",
+            "audio": True,
+        },
+    },
 ]
 
 DEFAULT_PRICING_BY_KEY: dict[str, dict] = {
@@ -146,7 +226,7 @@ DEFAULT_PRICING_BY_KEY: dict[str, dict] = {
 
 DEFAULT_SYSTEM_LIMITS: dict[str, int] = {
     "daily_image_generation_limit": 100,
-    "daily_video_generation_limit": 5,
+    "daily_video_generation_limit": 15,
     "daily_cf_neuron_limit": 9500,
     "daily_hf_gpu_seconds_limit": 300,
 }
@@ -523,9 +603,12 @@ def _hf_gpu_seconds_for_quote(
     resolved_type = job_type_override or req.job_type or "text_to_video"
     if req.engine == "ltx":
         res_key = "512p" if req.resolution in ("480p", "512p") else (req.resolution or "720p")
-        return resolved_type, HF_GPU_SECONDS_ESTIMATE.get(f"ltx_{res_key}", 60)
+        dur = int(req.duration_seconds or 4)
+        return resolved_type, estimate_ltx_gpu_seconds(dur, res_key, req.aspect_ratio)
     if req.duration_seconds in (6, 8):
         base = HF_GPU_SECONDS_ESTIMATE.get(f"{resolved_type}_chained", 100)
+    elif req.duration_seconds == 3:
+        base = 50 if resolved_type == "image_to_video" else 31
     else:
         base = HF_GPU_SECONDS_ESTIMATE.get(resolved_type, 40)
     steps = max(4, min(8, int(req.steps or 4)))
@@ -592,25 +675,30 @@ def _resolve_pricing_key(req: QuoteRequest) -> str:
             detail="duration_seconds and resolution are required for video quotes.",
         )
     if req.engine == "ltx":
-        if req.duration_seconds != 4:
+        if req.duration_seconds not in (2, 3, 4):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="LTX-2.3 with native audio currently supports 4-second videos only.",
+                detail="LTX-2.3 with native audio supports 2s, 3s, and 4s videos only.",
             )
         if req.resolution in ("480p", "512p"):
-            return "video_4s_512p_audio"
+            return f"video_{req.duration_seconds}s_512p_audio"
         if req.resolution == "720p":
-            return "video_4s_720p_audio"
+            return f"video_{req.duration_seconds}s_720p_audio"
         if req.resolution == "1024p_upscaled":
             if req.aspect_ratio and req.aspect_ratio not in ("1:1", "3:2", "2:3"):
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="1024p (Upscaled) is only available for 1:1, 3:2, and 2:3 aspect ratios.",
                 )
-            return "video_4s_1024p_upscaled_audio"
+            return f"video_{req.duration_seconds}s_1024p_upscaled_audio"
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="LTX-2.3 supports 512p, 720p, and 1024p_upscaled resolutions only.",
+        )
+    if req.duration_seconds not in (3, 4, 6, 8):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Wan 2.2 supports 3s, 4s, 6s, and 8s durations only.",
         )
     return f"video_{req.duration_seconds}s_{req.resolution}"
 

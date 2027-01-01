@@ -64,7 +64,7 @@ class QuoteRequest(BaseModel):
     media_type: Literal["image", "video"]
     quality: Literal["standard", "high_quality", "standard_editing"] | None = None
     aspect_ratio: str | None = None
-    duration_seconds: Literal[4, 6, 8] | None = None
+    duration_seconds: Literal[2, 3, 4, 6, 8] | None = None
     resolution: Literal["480p", "512p", "720p", "1024p_upscaled"] | None = None
     engine: Literal["wan", "ltx"] = "wan"
     job_type: Literal["text_to_video", "image_to_video"] | None = None

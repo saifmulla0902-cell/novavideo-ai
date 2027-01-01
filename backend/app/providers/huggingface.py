@@ -100,11 +100,30 @@ LTX_RESOLUTION_DIMENSIONS: dict[str, dict[str, tuple[int, int]]] = {
     },
 }
 
+LTX_DEFAULT_FRAME_RATE = 24.0
+
 LTX_ESTIMATED_GPU_SECONDS: dict[str, int] = {
-    "512p": 45,
-    "720p": 60,
-    "1024p_upscaled": 75,
+    "512p": 39,
+    "720p": 63,
+    "1024p_upscaled": 98,
 }
+
+
+def estimate_ltx_gpu_seconds(
+    duration_seconds: int,
+    resolution: str,
+    aspect_ratio: str | None = None,
+) -> int:
+    """Match Upsampler/ltx-video dynamic ZeroGPU reservation formula (24 fps, 20-110s)."""
+    res_key = "512p" if resolution in ("480p", "512p") else resolution
+    ratio_map = LTX_RESOLUTION_DIMENSIONS.get(res_key) or LTX_RESOLUTION_DIMENSIONS["720p"]
+    default_ratio = "3:2" if res_key == "1024p_upscaled" else "16:9"
+    ratio = aspect_ratio if (aspect_ratio and aspect_ratio in ratio_map) else default_ratio
+    width, height = ratio_map[ratio]
+    raw_frames = int(float(duration_seconds) * LTX_DEFAULT_FRAME_RATE) + 1
+    aligned_frames = ((raw_frames - 1 + 7) // 8) * 8 + 1
+    mpx_frames = (int(width) * int(height) * aligned_frames) / 1_000_000
+    return int(min(110, max(20, 15 + 0.55 * mpx_frames)))
 
 
 def predict_ltx_aspect_ratio_from_dims(width: int, height: int) -> str:
@@ -340,13 +359,13 @@ class HuggingFaceWanVideoProvider(_HuggingFaceZeroGPUBase):
 
     def capabilities(self) -> VideoCapabilities:
         # Verified against live Upsampler/wan-2-2-14b-text-to-video app.py:
-        # - FIXED_FPS = 16, MAX_FRAMES_MODEL = 80 -> max 5.0s -> 4s cleanly supported (6s/8s via chaining)
+        # - FIXED_FPS = 16, MAX_FRAMES_MODEL = 80 -> max 5.0s -> 3s & 4s natively supported (6s/8s via chaining)
         # - Resolution band: 480p only (832x480, 480x832, 640x640, 768x576, 576x768)
-        # - Negative prompt supported; ~39-40s ZeroGPU reservation at 4 steps
+        # - guidance_scale=1.0, guidance_scale_2=1.0 avoids the 2.2x CFG reservation penalty (~31s @ 3s, ~39s @ 4s)
         return VideoCapabilities(
             provider_name=self.provider_name,
             model_id=self.model_id,
-            supported_durations=(4,),
+            supported_durations=(3, 4),
             supported_resolutions=("480p",),
             supported_aspect_ratios=("16:9", "9:16", "1:1", "4:3", "3:4"),
             supports_image_to_video=False,
@@ -356,7 +375,7 @@ class HuggingFaceWanVideoProvider(_HuggingFaceZeroGPUBase):
             default_steps=4,
             max_steps=8,
             default_guidance_scale=1.0,
-            default_guidance_scale_2=2.0,
+            default_guidance_scale_2=1.0,
         )
 
     def _validate_and_resolve_aspect_choice(
@@ -536,13 +555,13 @@ class HuggingFaceWanI2VProvider(_HuggingFaceZeroGPUBase):
 
     def i2v_capabilities(self) -> VideoCapabilities:
         # Verified against live zerogpu-aoti/wan2-2-fp8da-aoti-faster & Upsampler I2V:
-        # - FIXED_FPS = 16, MAX_FRAMES_MODEL = 80 (5.0s max) -> 4s @ 480p natively supported
+        # - FIXED_FPS = 16, MAX_FRAMES_MODEL = 80 (5.0s max) -> 3s & 4s @ 480p natively supported
         # - Resolution band: 480p (auto aspect 832x480, 480x832, or 640x640 from input image)
-        # - @spaces.GPU(duration=steps*15) -> 60s reservation at steps=4
+        # - guidance_scale=1.0, guidance_scale_2=1.0 avoids the 2.2x CFG pass penalty on Upsampler I2V
         return VideoCapabilities(
             provider_name=self.provider_name,
             model_id=self.model_id,
-            supported_durations=(4,),
+            supported_durations=(3, 4),
             supported_resolutions=("480p",),
             supported_aspect_ratios=("16:9", "9:16", "1:1"),
             supports_image_to_video=True,
@@ -552,7 +571,7 @@ class HuggingFaceWanI2VProvider(_HuggingFaceZeroGPUBase):
             default_steps=4,
             max_steps=8,
             default_guidance_scale=1.0,
-            default_guidance_scale_2=3.0,
+            default_guidance_scale_2=1.0,
         )
 
     def capabilities(self) -> VideoCapabilities:
@@ -679,9 +698,9 @@ class HuggingFaceWanI2VProvider(_HuggingFaceZeroGPUBase):
 
 class HuggingFaceLTXVideoProvider(_HuggingFaceZeroGPUBase):
     """
-    Hugging Face ZeroGPU Lightricks/LTX-2-3 provider for Text-to-Video and
-    Image-to-Video with native synchronized audio (24 fps, 4s single clips,
-    512p / 720p / 1024p (Upscaled)).
+    Hugging Face ZeroGPU LTX-2.3 provider (e.g. Upsampler/ltx-video or Lightricks/LTX-2-3)
+    for Text-to-Video and Image-to-Video with native synchronized audio (24 fps,
+    2s / 3s / 4s clips, 512p / 720p / 1024p (Upscaled)).
     Space ID is read from Settings.HF_LTX_VIDEO_SPACE (.env).
     """
 
@@ -707,13 +726,13 @@ class HuggingFaceLTXVideoProvider(_HuggingFaceZeroGPUBase):
         return VideoCapabilities(
             provider_name=self.provider_name,
             model_id=self.model_id,
-            supported_durations=(4,),
+            supported_durations=(2, 3, 4),
             supported_resolutions=("512p", "720p", "1024p_upscaled"),
             supported_aspect_ratios=LTX_SUPPORTED_ASPECT_RATIOS,
             supports_image_to_video=True,
             supports_negative_prompt=False,
             max_prompt_length=1500,
-            estimated_gpu_seconds=LTX_ESTIMATED_GPU_SECONDS["720p"],
+            estimated_gpu_seconds=estimate_ltx_gpu_seconds(4, "720p", "16:9"),
             default_steps=4,
             max_steps=4,
             default_guidance_scale=1.0,
@@ -757,9 +776,9 @@ class HuggingFaceLTXVideoProvider(_HuggingFaceZeroGPUBase):
         self._require_configured()
         caps = self.capabilities()
 
-        if request.duration_seconds != 4:
+        if request.duration_seconds not in caps.supported_durations:
             raise ProviderExecutionError(
-                f"Connected LTX model ({self._space_id}) currently supports 4s videos only."
+                f"Connected LTX model ({self._space_id}) supports durations {caps.supported_durations} seconds only."
             )
 
         res_key = "512p" if request.resolution == "480p" else request.resolution

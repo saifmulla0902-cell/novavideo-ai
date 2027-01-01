@@ -167,8 +167,15 @@ def test_pricing_quote_balance_and_history_endpoints(credit_ctx) -> None:
     video_map = {item["setting_key"]: item["credit_cost"] for item in pricing["video"]}
     image_map = {item["setting_key"]: item["credit_cost"] for item in pricing["image"]}
     assert video_map == {
+        "video_3s_480p": 8,
         "video_4s_480p": 10,
         "video_4s_720p": 20,
+        "video_2s_512p_audio": 8,
+        "video_2s_720p_audio": 12,
+        "video_2s_1024p_upscaled_audio": 14,
+        "video_3s_512p_audio": 12,
+        "video_3s_720p_audio": 16,
+        "video_3s_1024p_upscaled_audio": 18,
         "video_4s_512p_audio": 15,
         "video_4s_720p_audio": 20,
         "video_4s_1024p_upscaled_audio": 20,

@@ -109,7 +109,7 @@ export interface QuoteRequest {
   media_type: "image" | "video";
   quality?: "standard" | "high_quality" | "standard_editing";
   aspect_ratio?: string;
-  duration_seconds?: 4 | 6 | 8;
+  duration_seconds?: 2 | 3 | 4 | 6 | 8;
   resolution?: "480p" | "512p" | "720p" | "1024p_upscaled";
   engine?: "wan" | "ltx";
   job_type?: "text_to_video" | "image_to_video";
@@ -652,6 +652,8 @@ export interface VideoEngineCapabilitiesOut {
   estimated_gpu_seconds: number;
   gpu_seconds_by_resolution?: Record<string, number>;
   credit_cost_by_resolution?: Record<string, number>;
+  gpu_seconds_by_duration?: Record<string, Record<string, number>>;
+  credit_costs_by_duration?: Record<string, Record<string, number>>;
 }
 
 export interface VideoCapabilitiesResponse {

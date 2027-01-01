@@ -139,7 +139,7 @@ export function VideoStudioPage() {
   const [i2vAspectRatio, setI2VAspectRatio] = useState<string>("auto");
   const [detectedUploadRatio, setDetectedUploadRatio] = useState<string | null>(null);
   const [steps, setSteps] = useState<number>(4);
-  const [guidancePreset, setGuidancePreset] = useState<"balanced" | "raw" | "strong">("balanced");
+  const [guidancePreset, setGuidancePreset] = useState<"balanced" | "medium" | "strong">("balanced");
   const [idempotencyKey, setIdempotencyKey] = useState(() => generateIdempotencyKey());
 
   const [capabilities, setCapabilities] = useState<VideoCapabilitiesResponse | null>(null);
@@ -252,7 +252,7 @@ export function VideoStudioPage() {
 
   useEffect(() => {
     if (engine === "ltx") {
-      if (durationSeconds !== 4) {
+      if (durationSeconds !== 2 && durationSeconds !== 3 && durationSeconds !== 4) {
         setDurationSeconds(4);
       }
       if (
@@ -265,6 +265,9 @@ export function VideoStudioPage() {
         setResolution("720p");
       }
     } else {
+      if (durationSeconds !== 3 && durationSeconds !== 4 && durationSeconds !== 6 && durationSeconds !== 8) {
+        setDurationSeconds(4);
+      }
       if (resolution !== "480p") {
         setResolution("480p");
       }
@@ -286,7 +289,10 @@ export function VideoStudioPage() {
             : resolution
           : "720p"
         : "480p";
-    const quoteDur = engine === "ltx" ? 4 : (durationSeconds as 4 | 6 | 8);
+    const quoteDur =
+      engine === "ltx"
+        ? ([2, 3, 4].includes(durationSeconds) ? durationSeconds : 4)
+        : ([3, 4, 6, 8].includes(durationSeconds) ? durationSeconds : 4);
     const quoteRatio =
       engine === "ltx"
         ? mode === "i2v"
@@ -299,7 +305,7 @@ export function VideoStudioPage() {
       const res = await fetchGenerationQuote(accessToken, {
         media_type: "video",
         engine,
-        duration_seconds: quoteDur as 4 | 6 | 8,
+        duration_seconds: quoteDur as 2 | 3 | 4 | 6 | 8,
         resolution: quoteRes as "480p" | "512p" | "720p" | "1024p_upscaled",
         aspect_ratio: quoteRatio,
         job_type: mode === "i2v" ? "image_to_video" : "text_to_video",
@@ -396,14 +402,13 @@ export function VideoStudioPage() {
   };
 
   const resolvedGuidanceScales = (): { g1: number; g2: number } => {
-    if (guidancePreset === "raw") {
-      return { g1: 1.0, g2: 1.0 };
+    if (guidancePreset === "medium") {
+      return { g1: 1.0, g2: 2.0 };
     }
     if (guidancePreset === "strong") {
       return { g1: 1.5, g2: 3.5 };
     }
-    const defaultG2 = mode === "i2v" ? 3.0 : 2.0;
-    return { g1: 1.0, g2: defaultG2 };
+    return { g1: 1.0, g2: 1.0 };
   };
 
   const handleFileSelected = (file: File | null) => {
@@ -475,6 +480,10 @@ export function VideoStudioPage() {
             ? "720p"
             : resolution
           : resolution;
+      const submitDuration =
+        engine === "ltx"
+          ? ([2, 3, 4].includes(durationSeconds) ? durationSeconds : 4)
+          : ([3, 4, 6, 8].includes(durationSeconds) ? durationSeconds : 4);
       try {
         const created = await createVideoI2VGeneration(
           accessToken,
@@ -485,7 +494,7 @@ export function VideoStudioPage() {
             negative_prompt:
               engine === "wan" && negativePrompt.trim() ? negativePrompt.trim() : null,
             engine,
-            duration_seconds: engine === "ltx" ? 4 : durationSeconds,
+            duration_seconds: submitDuration,
             resolution: submitResolution,
             aspect_ratio: engine === "ltx" ? i2vAspectRatio : "auto",
             steps: engine === "ltx" ? 4 : steps,
@@ -523,6 +532,10 @@ export function VideoStudioPage() {
           ? "720p"
           : resolution
         : resolution;
+    const submitDuration =
+      engine === "ltx"
+        ? ([2, 3, 4].includes(durationSeconds) ? durationSeconds : 4)
+        : ([3, 4, 6, 8].includes(durationSeconds) ? durationSeconds : 4);
     try {
       const created = await createVideoGeneration(
         accessToken,
@@ -532,7 +545,7 @@ export function VideoStudioPage() {
           negative_prompt:
             engine === "wan" && negativePrompt.trim() ? negativePrompt.trim() : null,
           engine,
-          duration_seconds: engine === "ltx" ? 4 : durationSeconds,
+          duration_seconds: submitDuration,
           resolution: submitResolution,
           aspect_ratio: aspectRatio,
           steps: engine === "ltx" ? 4 : steps,
@@ -596,25 +609,38 @@ export function VideoStudioPage() {
   const activeLtxCaps = (mode === "i2v" ? i2vCapabilities?.ltx : capabilities?.ltx) ?? null;
   const activeCaps = activeWanCaps;
   const activeEngineCaps = engine === "ltx" ? activeLtxCaps : activeWanCaps;
+  const ltxDur = [2, 3, 4].includes(durationSeconds) ? durationSeconds : 4;
+  const wanDur = [3, 4, 6, 8].includes(durationSeconds) ? durationSeconds : 4;
+  const ltxRes =
+    resolution === "512p"
+      ? "512p"
+      : resolution === "1024p_upscaled" && canUse1024pUpscaled
+        ? "1024p_upscaled"
+        : "720p";
+  const ltxDurationCosts = activeLtxCaps?.credit_costs_by_duration?.[String(ltxDur)];
+  const ltxDurationGpus = activeLtxCaps?.gpu_seconds_by_duration?.[String(ltxDur)];
   const expectedPricingKey =
     engine === "ltx"
-      ? resolution === "512p"
-        ? "video_4s_512p_audio"
-        : resolution === "1024p_upscaled" && canUse1024pUpscaled
-          ? "video_4s_1024p_upscaled_audio"
-          : "video_4s_720p_audio"
-      : `video_${durationSeconds}s_${resolution}`;
+      ? `video_${ltxDur}s_${ltxRes}_audio`
+      : `video_${wanDur}s_${resolution}`;
   const activeQuote = quote && quote.pricing_key === expectedPricingKey ? quote : null;
+  const defaultLtxCost = (d: number, r: string): number => {
+    const capVal = activeLtxCaps?.credit_costs_by_duration?.[String(d)]?.[r];
+    if (typeof capVal === "number") return capVal;
+    if (d === 2) return r === "512p" ? 8 : r === "720p" ? 12 : 14;
+    if (d === 3) return r === "512p" ? 12 : r === "720p" ? 16 : 18;
+    return r === "512p" ? 15 : 20;
+  };
   const fallbackCost =
     engine === "ltx"
-      ? resolution === "512p"
-        ? 15
-        : 20
-      : durationSeconds === 8
-        ? 20
-        : durationSeconds === 6
-          ? 15
-          : 10;
+      ? defaultLtxCost(ltxDur, ltxRes)
+      : wanDur === 3
+        ? 8
+        : wanDur === 8
+          ? 20
+          : wanDur === 6
+            ? 15
+            : 10;
   const providerReady = activeEngineCaps?.is_configured ?? false;
   const disableSubmit =
     submitting ||
@@ -713,7 +739,7 @@ export function VideoStudioPage() {
             <span className="truncate rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
               {activeEngineCaps?.model_id ||
                 (engine === "ltx"
-                  ? "Lightricks/LTX-2-3"
+                  ? "Upsampler/ltx-video"
                   : mode === "i2v"
                     ? "zerogpu-aoti/wan2-2-fp8da-aoti-faster"
                     : "Upsampler/wan-2-2-14b-text-to-video")}
@@ -728,6 +754,7 @@ export function VideoStudioPage() {
                 type="button"
                 onClick={() => {
                   setEngine("wan");
+                  setDurationSeconds((prev) => (prev === 2 ? 3 : prev));
                   setResolution("480p");
                   setErrorMsg(null);
                   setIdempotencyKey(generateIdempotencyKey());
@@ -740,14 +767,14 @@ export function VideoStudioPage() {
               >
                 <span className="block font-semibold text-zinc-100">Wan 2.2 (Silent)</span>
                 <span className="mt-0.5 block text-[10px] text-zinc-400">
-                  4s/6s/8s @ 480p · 10–20 cr
+                  3s–8s @ 480p · 8–20 cr
                 </span>
               </button>
               <button
                 type="button"
                 onClick={() => {
                   setEngine("ltx");
-                  setDurationSeconds(4);
+                  setDurationSeconds((prev) => ([2, 3, 4].includes(prev) ? prev : 4));
                   setResolution((prev) =>
                     prev === "512p" || prev === "720p" || prev === "1024p_upscaled"
                       ? prev
@@ -767,7 +794,7 @@ export function VideoStudioPage() {
                   <span>LTX-2.3 (With Audio)</span>
                 </span>
                 <span className="mt-0.5 block text-[10px] text-zinc-400">
-                  4s · 512p/720p/1024p · 15–20 cr
+                  2s/3s/4s · 512p–1024p · 8–20 cr
                 </span>
               </button>
             </div>
@@ -1003,24 +1030,11 @@ export function VideoStudioPage() {
                   )}
                 </div>
                 {engine === "ltx" ? (
-                  <div className="grid grid-cols-1 gap-2">
-                    <div className="rounded-xl border border-indigo-500/70 bg-indigo-500/15 px-3 py-2 text-center text-xs font-medium text-indigo-100">
-                      <span className="block font-semibold">
-                        4 seconds · Native Synchronized Audio (24 fps)
-                      </span>
-                      <span className="block text-[10px] text-indigo-200/80">
-                        {resolution === "512p"
-                          ? `${activeLtxCaps?.credit_cost_by_resolution?.["512p"] ?? 15} credits`
-                          : `${activeLtxCaps?.credit_cost_by_resolution?.[resolution] ?? 20} credits`}{" "}
-                        · Switch to Wan 2.2 above for silent 6s or 8s videos
-                      </span>
-                    </div>
-                  </div>
-                ) : (
                   <div className="grid grid-cols-3 gap-2">
-                    {(activeWanCaps?.supported_durations ?? [4]).map((d) => {
-                      const selected = durationSeconds === d;
-                      const cost = d === 4 ? 10 : d === 6 ? 15 : 20;
+                    {(activeLtxCaps?.supported_durations ?? [2, 3, 4]).map((d) => {
+                      const selected = ltxDur === d;
+                      const cost = defaultLtxCost(d, ltxRes);
+                      const estSec = activeLtxCaps?.gpu_seconds_by_duration?.[String(d)]?.[ltxRes];
                       return (
                         <button
                           key={d}
@@ -1029,14 +1043,43 @@ export function VideoStudioPage() {
                             setDurationSeconds(d);
                             setIdempotencyKey(generateIdempotencyKey());
                           }}
-                          className={`rounded-xl border px-3 py-2 text-center text-xs font-medium transition ${
+                          className={`rounded-xl border px-2.5 py-2 text-center text-xs font-medium transition ${
                             selected
                               ? "border-indigo-500/70 bg-indigo-500/15 text-indigo-100 shadow-xs"
                               : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
                           }`}
                         >
-                          <span className="block font-semibold">{d} seconds</span>
-                          <span className="block text-[10px] text-zinc-400">{cost} credits</span>
+                          <span className="block font-semibold">
+                            {d}s{d <= 3 ? " · Fast" : ""}
+                          </span>
+                          <span className="block text-[10px] text-zinc-400">
+                            {cost} cr{estSec ? ` · ~${estSec}s` : ""}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {(activeWanCaps?.supported_durations ?? [3, 4]).map((d) => {
+                      const selected = durationSeconds === d;
+                      const cost = d === 3 ? 8 : d === 4 ? 10 : d === 6 ? 15 : 20;
+                      return (
+                        <button
+                          key={d}
+                          type="button"
+                          onClick={() => {
+                            setDurationSeconds(d);
+                            setIdempotencyKey(generateIdempotencyKey());
+                          }}
+                          className={`rounded-xl border px-2.5 py-2 text-center text-xs font-medium transition ${
+                            selected
+                              ? "border-indigo-500/70 bg-indigo-500/15 text-indigo-100 shadow-xs"
+                              : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+                          }`}
+                        >
+                          <span className="block font-semibold">{d}s</span>
+                          <span className="block text-[10px] text-zinc-400">{cost} cr</span>
                         </button>
                       );
                     })}
@@ -1061,14 +1104,14 @@ export function VideoStudioPage() {
                     {engine === "ltx" ? (
                       <>
                         <option value="512p">
-                          480p / 512p (15 credits · Audio)
+                          480p / 512p ({defaultLtxCost(ltxDur, "512p")} credits · Audio)
                         </option>
                         <option value="720p">
-                          720p (20 credits · Audio)
+                          720p ({defaultLtxCost(ltxDur, "720p")} credits · Audio)
                         </option>
                         {canUse1024pUpscaled && (
                           <option value="1024p_upscaled">
-                            1024p (Upscaled) (20 credits · Audio)
+                            1024p (Upscaled) ({defaultLtxCost(ltxDur, "1024p_upscaled")} credits · Audio)
                           </option>
                         )}
                       </>
@@ -1197,16 +1240,20 @@ export function VideoStudioPage() {
                       id="video-guidance"
                       value={guidancePreset}
                       onChange={(e) => {
-                        setGuidancePreset(e.target.value as "balanced" | "raw" | "strong");
+                        setGuidancePreset(e.target.value as "balanced" | "medium" | "strong");
                         setIdempotencyKey(generateIdempotencyKey());
                       }}
                       className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500/60 focus:outline-none"
                     >
                       <option value="balanced">
-                        Balanced ({mode === "i2v" ? "CFG 1.0 / 3.0" : "CFG 1.0 / 2.0"} · Recommended)
+                        Balanced (CFG 1.0 / 1.0 · Fast GPU · Recommended)
                       </option>
-                      <option value="raw">Lightning Raw (CFG 1.0 / 1.0 · Minimal CFG)</option>
-                      <option value="strong">Strict Prompt Follow (CFG 1.5 / 3.5)</option>
+                      <option value="medium">
+                        Extra Guidance (CFG 1.0 / 2.0 · 2.2x GPU time)
+                      </option>
+                      <option value="strong">
+                        Strict Prompt Follow (CFG 1.5 / 3.5 · 2.2x GPU time)
+                      </option>
                     </select>
                   </div>
                 </div>
@@ -1219,17 +1266,23 @@ export function VideoStudioPage() {
                     <>
                       <strong>LTX-2.3</strong> outputs{" "}
                       <strong>
-                        4s MP4 with synchronized audio
-                        {effectiveLtxRatio && LTX_PIXEL_MAP[resolution]?.[effectiveLtxRatio]
-                          ? ` (${LTX_PIXEL_MAP[resolution][effectiveLtxRatio]})`
+                        {ltxDur}s MP4 with synchronized audio
+                        {effectiveLtxRatio && LTX_PIXEL_MAP[ltxRes]?.[effectiveLtxRatio]
+                          ? ` (${LTX_PIXEL_MAP[ltxRes][effectiveLtxRatio]})`
                           : ""}
                       </strong>
+                      {ltxDurationGpus?.[ltxRes]
+                        ? ` (~${ltxDurationGpus[ltxRes]}s ZeroGPU)`
+                        : ""}
                       .{" "}
                       {canUse1024pUpscaled
                         ? resolution === "1024p_upscaled"
-                          ? "1024p (Upscaled) is capped at 1536×1024 (~75s ZeroGPU budget)."
+                          ? "1024p (Upscaled) is capped at 1536×1024 for ZeroGPU safety."
                           : "1024p (Upscaled) is available for this aspect ratio in the Quality menu."
-                        : "1024p (Upscaled) is hidden for this aspect ratio and unlocks on 1:1, 3:2, and 2:3."}
+                        : "1024p (Upscaled) is hidden for this aspect ratio and unlocks on 1:1, 3:2, and 2:3."}{" "}
+                      {ltxDurationCosts
+                        ? "Use 2s/3s @ 512p to get ~10–13 videos/day on a free HF token."
+                        : null}
                     </>
                   ) : durationSeconds === 6 || durationSeconds === 8 ? (
                     <>
@@ -1241,17 +1294,13 @@ export function VideoStudioPage() {
                     </>
                   ) : (
                     <>
-                      Wan 2.2 supports <strong>4s @ 480p</strong>{" "}
+                      Wan 2.2 supports <strong>3s &amp; 4s @ 480p</strong> (~31–39s ZeroGPU @ CFG 1.0){" "}
                       {mode === "i2v" ? (
-                        <>
-                          matching your uploaded image&apos;s aspect ratio (~
-                          {i2vCapabilities?.estimated_gpu_seconds ?? 60}s ZeroGPU reservation).
-                        </>
+                        <>matching your uploaded image&apos;s aspect ratio.</>
                       ) : (
                         <>
-                          in <strong>16:9, 9:16, 1:1, 4:3, 3:4</strong> (~
-                          {capabilities?.estimated_gpu_seconds ?? 40}s ZeroGPU per clip). Switch to{" "}
-                          <strong>LTX-2.3</strong> above for 720p &amp; audio.
+                          in <strong>16:9, 9:16, 1:1, 4:3, 3:4</strong>. Switch to{" "}
+                          <strong>LTX-2.3</strong> above for 2s–4s audio &amp; 720p.
                         </>
                       )}{" "}
                       {activeWanCaps && !activeWanCaps.supported_durations.includes(6) ? (
@@ -1579,8 +1628,8 @@ export function VideoStudioPage() {
                 title="No video generated yet"
                 description={
                   mode === "i2v"
-                    ? "Upload a starting image and motion prompt to generate a 4s, 6s, or 8s 480p MP4 saved automatically to private Supabase Storage."
-                    : "Submit a prompt to generate a 4s, 6s, or 8s 480p MP4 clip saved automatically to private Supabase Storage."
+                    ? "Upload a starting image and motion prompt to generate a 2s–4s LTX (Audio) or 3s–8s Wan 2.2 MP4 saved automatically to private Supabase Storage."
+                    : "Submit a prompt to generate a 2s–4s LTX (Audio) or 3s–8s Wan 2.2 MP4 clip saved automatically to private Supabase Storage."
                 }
               />
             )}

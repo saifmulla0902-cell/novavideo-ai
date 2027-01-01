@@ -54,6 +54,6 @@ services:
       - key: HF_I2V_SPACE
         value: zerogpu-aoti/wan2-2-fp8da-aoti-faster
       - key: HF_LTX_VIDEO_SPACE
-        value: Lightricks/LTX-2-3
+        value: Upsampler/ltx-video
       - key: HF_VIDEO_TIMEOUT_SECONDS
         value: "300"

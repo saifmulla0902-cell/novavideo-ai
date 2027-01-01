@@ -36,7 +36,9 @@ from app.providers.base import (
 from app.providers.huggingface import (
     LTX_RESOLUTION_DIMENSIONS,
     HuggingFaceLTXVideoProvider,
+    HuggingFaceWanI2VProvider,
     HuggingFaceWanVideoProvider,
+    estimate_ltx_gpu_seconds,
 )
 from app.services.credit_service import (
     QUOTA_EXCEEDED_MESSAGE,
@@ -202,7 +204,7 @@ class FakeWanT2VProvider(VideoProvider):
         return VideoCapabilities(
             provider_name=self.provider_name,
             model_id=self.model_id,
-            supported_durations=(4,),
+            supported_durations=(3, 4),
             supported_resolutions=("480p",),
             supported_aspect_ratios=("16:9", "9:16", "1:1", "4:3", "3:4"),
             supports_image_to_video=False,
@@ -271,7 +273,7 @@ class FakeLTXProvider(VideoProvider):
         return VideoCapabilities(
             provider_name=self.provider_name,
             model_id=self.model_id,
-            supported_durations=(4,),
+            supported_durations=(2, 3, 4),
             supported_resolutions=("512p", "720p", "1024p_upscaled"),
             supported_aspect_ratios=("16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"),
             supports_image_to_video=True,
@@ -328,7 +330,7 @@ class FakeLTXProvider(VideoProvider):
                 file_extension="mp4",
                 width=w,
                 height=h,
-                duration_seconds=4.0,
+                duration_seconds=float(request.duration_seconds),
                 aspect_ratio=ratio,
                 provider_name=self.provider_name,
                 model_name=self.model_id,
@@ -659,7 +661,7 @@ def test_huggingface_ltx_provider_contract_dims_audio_and_errors(tmp_path) -> No
         )
 
     # Unsupported 6s rejected cleanly
-    with pytest.raises(ProviderExecutionError, match="4s"):
+    with pytest.raises(ProviderExecutionError, match="durations"):
         provider.generate_video(
             VideoGenerationInput(
                 original_prompt="Ocean",
@@ -704,7 +706,7 @@ def test_ltx_capabilities_pricing_quotes_and_hidden_upscale_enforcement(ltx_ctx)
     ltx = data["ltx"]
     assert ltx is not None
     assert ltx["model_id"] == "Lightricks/LTX-2-3"
-    assert ltx["supported_durations"] == [4]
+    assert ltx["supported_durations"] == [2, 3, 4]
     assert ltx["supported_resolutions"] == ["512p", "720p", "1024p_upscaled"]
     assert ltx["resolution_labels"]["1024p_upscaled"] == "1024p (Upscaled · Audio)"
     assert ltx["aspect_ratios_by_resolution"]["1024p_upscaled"] == ["1:1", "3:2", "2:3"]
@@ -712,6 +714,11 @@ def test_ltx_capabilities_pricing_quotes_and_hidden_upscale_enforcement(ltx_ctx)
         "512p": 15,
         "720p": 20,
         "1024p_upscaled": 20,
+    }
+    assert ltx["credit_costs_by_duration"] == {
+        "2": {"512p": 8, "720p": 12, "1024p_upscaled": 14},
+        "3": {"512p": 12, "720p": 16, "1024p_upscaled": 18},
+        "4": {"512p": 15, "720p": 20, "1024p_upscaled": 20},
     }
     assert ltx["supports_audio"] is True
 
@@ -1000,3 +1007,80 @@ def test_shared_video_lock_serializes_wan_and_ltx_requests(ltx_ctx) -> None:
         assert f2.result().status_code == 202
 
     assert tracker.max_active_seen == 1
+
+
+def test_fast_short_durations_upsampler_ltx_default_and_wan_cfg1(ltx_ctx) -> None:
+    # 1. Default LTX Space points to Upsampler/ltx-video and estimators match 24 fps formula
+    default_settings = Settings(_env_file=None, HF_TOKEN="hf_test")
+    assert default_settings.HF_LTX_VIDEO_SPACE == "Upsampler/ltx-video"
+    assert estimate_ltx_gpu_seconds(2, "512p", "1:1") == 22
+    assert estimate_ltx_gpu_seconds(2, "512p", "16:9") == 27
+    assert estimate_ltx_gpu_seconds(3, "512p", "16:9") == 33
+    assert estimate_ltx_gpu_seconds(4, "512p", "16:9") == 39
+    assert estimate_ltx_gpu_seconds(4, "720p", "16:9") == 63
+    assert estimate_ltx_gpu_seconds(4, "1024p_upscaled", "3:2") == 98
+
+    wan_caps = HuggingFaceWanVideoProvider(default_settings).capabilities()
+    wan_i2v_caps = HuggingFaceWanI2VProvider(default_settings).i2v_capabilities()
+    ltx_caps = HuggingFaceLTXVideoProvider(default_settings).capabilities()
+    assert wan_caps.supported_durations == (3, 4)
+    assert wan_caps.default_guidance_scale_2 == 1.0
+    assert wan_i2v_caps.supported_durations == (3, 4)
+    assert wan_i2v_caps.default_guidance_scale_2 == 1.0
+    assert ltx_caps.supported_durations == (2, 3, 4)
+
+    # 2. End-to-end 2s (8 cr) & 3s (12 cr / 8 cr) T2V + I2V flow + quotes
+    client, _, _, fake_wan, fake_ltx, _, _ = ltx_ctx
+    _, token = _sync_user(client, "fastclips@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    r_ltx_2s = client.post(
+        "/api/v1/generations/video",
+        headers={**headers, "Idempotency-Key": "ltx-fast-2s"},
+        json={
+            "prompt": "Raindrops rippling across a quiet puddle",
+            "engine": "ltx",
+            "duration_seconds": 2,
+            "resolution": "512p",
+            "aspect_ratio": "1:1",
+        },
+    )
+    assert r_ltx_2s.status_code == 202
+    assert r_ltx_2s.json()["remaining_balance"] == 12
+    st_2s = client.get(f"/api/v1/generations/{r_ltx_2s.json()['job']['id']}/status", headers=headers).json()["job"]
+    assert st_2s["status"] == "completed"
+    assert st_2s["credit_cost"] == 8
+    assert st_2s["media"]["duration_seconds"] == 2.0
+    assert fake_ltx.t2v_calls[-1].duration_seconds == 2
+
+    # User now has 12 credits -> can afford a 3s LTX 512p (12 cr) or 3s Wan (8 cr)
+    r_ltx_3s = client.post(
+        "/api/v1/generations/video",
+        headers={**headers, "Idempotency-Key": "ltx-fast-3s"},
+        json={
+            "prompt": "Sunlight shining through forest leaves",
+            "engine": "ltx",
+            "duration_seconds": 3,
+            "resolution": "512p",
+            "aspect_ratio": "16:9",
+        },
+    )
+    assert r_ltx_3s.status_code == 202
+    assert r_ltx_3s.json()["remaining_balance"] == 0
+
+    _, token2 = _sync_user(client, "fastwan3s@example.com")
+    r_wan_3s = client.post(
+        "/api/v1/generations/video",
+        headers={"Authorization": f"Bearer {token2}", "Idempotency-Key": "wan-fast-3s"},
+        json={
+            "prompt": "Misty mountain dawn",
+            "engine": "wan",
+            "duration_seconds": 3,
+            "resolution": "480p",
+            "aspect_ratio": "16:9",
+        },
+    )
+    assert r_wan_3s.status_code == 202
+    assert r_wan_3s.json()["remaining_balance"] == 12
+    assert fake_wan.calls[-1].guidance_scale_2 == 1.0
+    assert fake_wan.calls[-1].duration_seconds == 3

@@ -8,7 +8,7 @@
 
 See [docs/PHASE_CHECKLIST.md](docs/PHASE_CHECKLIST.md) for verified milestone status and [docs/free_tier_limits.md](docs/free_tier_limits.md) for exact free-tier quotas and observed benchmarks.
 
-> **Third-Party AI Data Notice:** Prompts and uploaded reference images submitted for image generation, image editing, or video generation are sent from the FastAPI backend to external free-tier AI inference providers — **Cloudflare Workers AI** (`@cf/black-forest-labs/flux-1-schnell`, `@cf/black-forest-labs/flux-2-klein-4b`, `@cf/meta/llama-3.2-11b-vision-instruct`, `@cf/meta/llama-3.1-8b-instruct-fast`, `@cf/meta/llama-guard-3-8b`) and configured **Hugging Face ZeroGPU Spaces** (`Upsampler/wan-2-2-14b-text-to-video`, `zerogpu-aoti/wan2-2-fp8da-aoti-faster`, `Lightricks/LTX-2-3`). Do not upload confidential, private, or misleading likeness content. Completed outputs save privately to Supabase Storage (`novavideo-private`) and load only via short-lived signed URLs.
+> **Third-Party AI Data Notice:** Prompts and uploaded reference images submitted for image generation, image editing, or video generation are sent from the FastAPI backend to external free-tier AI inference providers — **Cloudflare Workers AI** (`@cf/black-forest-labs/flux-1-schnell`, `@cf/black-forest-labs/flux-2-klein-4b`, `@cf/meta/llama-3.2-11b-vision-instruct`, `@cf/meta/llama-3.1-8b-instruct-fast`, `@cf/meta/llama-guard-3-8b`) and configured **Hugging Face ZeroGPU Spaces** (`Upsampler/wan-2-2-14b-text-to-video`, `zerogpu-aoti/wan2-2-fp8da-aoti-faster`, `Upsampler/ltx-video`). Do not upload confidential, private, or misleading likeness content. Completed outputs save privately to Supabase Storage (`novavideo-private`) and load only via short-lived signed URLs.
 
 ---
 
@@ -22,8 +22,8 @@ See [docs/PHASE_CHECKLIST.md](docs/PHASE_CHECKLIST.md) for verified milestone st
   - **Text-to-Image:** All 7 aspect ratios (`1:1`, `16:9`, `9:16`, `4:3`, `3:4`, `3:2`, `2:3`) — `1:1` via `@cf/black-forest-labs/flux-1-schnell` (`standard` 4 steps / `5 cr`, `high_quality` 8 steps / `10 cr`) and non-square ratios via `@cf/black-forest-labs/flux-2-klein-4b` (`5 cr`).
   - **Image Editing:** Edit uploaded PNG/JPEG/WebP images (`<= 10 MB`, EXIF-stripped, scaled `< 512px`) in all 7 ratios via `FLUX.2 klein 4B` (`5 cr`) with required rights confirmation.
 - **Video Studio (`Text-to-Video` & `Image-to-Video`, Multi-Engine):**
-  - **Wan 2.2 Silent (`Upsampler/wan-2-2-14b-text-to-video` & `zerogpu-aoti/wan2-2-fp8da-aoti-faster`):** `4s` (`10 cr`), `6s` (`15 cr`), and `8s` (`20 cr`) at `480p`; T2V supports 5 aspect ratios (`16:9`, `9:16`, `1:1`, `4:3`, `3:4`); `6s`/`8s` extend clip 1's exact last frame via `ffmpeg` stream concat (no slow-down or looping); configurable `steps` (`4`/`6`/`8`) & `CFG` presets + negative prompt.
-  - **Lightricks LTX-2.3 (`Lightricks/LTX-2-3`, T2V + I2V with Native Audio):** `4s` @ `24 fps` synchronized audio in `480p/512p` (`15 cr`, 7 ratios), native `720p` (`20 cr`, 7 ratios), and `1024p (Upscaled)` (`20 cr`, `1:1` `1024×1024`, `3:2` `1536×1024`, `2:3` `1024×1536` only).
+  - **Wan 2.2 Silent (`Upsampler/wan-2-2-14b-text-to-video` & `zerogpu-aoti/wan2-2-fp8da-aoti-faster`):** `3s` (`8 cr`), `4s` (`10 cr`), `6s` (`15 cr`), and `8s` (`20 cr`) at `480p`; T2V supports 5 aspect ratios (`16:9`, `9:16`, `1:1`, `4:3`, `3:4`); defaults `CFG 1.0 / 1.0` to avoid the Space's `2.2×` GPU pass multiplier (`~31–39s` GPU, **`7–9` Wan clips/day**); `6s`/`8s` extend clip 1's exact last frame via `ffmpeg` stream concat; configurable `steps` (`4`/`6`/`8`) + `CFG` presets + negative prompt.
+  - **Lightricks LTX-2.3 (`Upsampler/ltx-video`, T2V + I2V with Native Audio):** `2s` / `3s` / `4s` @ `24 fps` synchronized audio with dynamic ZeroGPU reservation (`20s` min floor, **`~7–13+` clips/day** on `512p` `2s–4s`) in `480p/512p` (`8 / 12 / 15 cr`, 7 ratios), native `720p` (`12 / 16 / 20 cr`, 7 ratios), and `1024p (Upscaled)` (`14 / 18 / 20 cr`, `1:1`, `3:2`, `2:3` only).
   - **Persistent Sequential Queue:** Shared `_VIDEO_PROVIDER_LOCK` (`concurrency=1`), real milestone tracking + elapsed progress animation, cancel-while-queued, and startup recovery of interrupted jobs.
 - **Multilingual Prompt Pipeline, Moderation & Burst Rate Limits:**
   - Supports **19+ languages** (including English, Hindi, and Hinglish) with action- and camera-preserving translation (`llama-3.1-8b-instruct-fast`), optional **Enhance Motion Prompt** preview (`POST /api/v1/prompts/enhance`), deterministic + Llama Guard (`llama-guard-3-8b`) + fail-closed vision safety & anti-deepfake real-person protection (`llama-3.2-11b-vision-instruct`).
@@ -57,7 +57,7 @@ flowchart LR
 | **Backend API & Worker** | Python, FastAPI, Pydantic v2 / Pydantic Settings, SQLAlchemy 2, Alembic, `psycopg[binary]` | Render Free Web Service (`$0/mo`, 512 MB RAM) |
 | **Auth, Database & Storage** | Supabase Auth (Google OAuth, `ES256`/`RS256`/`HS256`), PostgreSQL 15+ (RLS), Private Storage Buckets | Supabase Free Plan (`$0/mo`, 500 MB DB, 1 GB Storage) |
 | **Image AI & Moderation** | `@cf/black-forest-labs/flux-1-schnell`, `flux-2-klein-4b`, `llama-3.1-8b-instruct-fast`, `llama-guard-3-8b`, `llama-3.2-11b-vision-instruct` | Cloudflare Workers AI (`$0/mo`, 10,000 Neurons/day) |
-| **Video AI & Media Tools** | `gradio_client`, `Upsampler/wan-2-2-14b-text-to-video`, `zerogpu-aoti/wan2-2-fp8da-aoti-faster`, `Lightricks/LTX-2-3`, `Pillow`, `imageio-ffmpeg` / `ffmpeg` | Hugging Face ZeroGPU (`$0/mo`, 300 GPU sec/day) |
+| **Video AI & Media Tools** | `gradio_client`, `Upsampler/wan-2-2-14b-text-to-video`, `zerogpu-aoti/wan2-2-fp8da-aoti-faster`, `Upsampler/ltx-video`, `Pillow`, `imageio-ffmpeg` / `ffmpeg` | Hugging Face ZeroGPU (`$0/mo`, 300 GPU sec/day) |
 
 ---
 
@@ -159,7 +159,7 @@ ON CONFLICT (user_id, role) DO NOTHING;
 | **Supabase Database** | 500 MB storage, ~500 MB RAM, pauses after 7 days inactivity | Session Pooler URI (`5432`) for IPv4 networks (`pool_size=5`, `pool_pre_ping=True`) |
 | **Supabase Storage** | 1 GB total across buckets, 5 GB egress/month | Private bucket (`novavideo-private`), **`50 MB`** cap per user, `10 MB` max upload, signed URLs only |
 | **Cloudflare Workers AI** | **10,000 Neurons/day** (resets `00:00 UTC`) | **`9,500 Neurons/day`** guardrail + `100` daily image cap (counts safety & translation calls too) |
-| **Hugging Face ZeroGPU** | **300 GPU seconds/day** (resets 24h after first run) | **`300s/day`** shared pool across Wan T2V/I2V & LTX-2.3 + `5` daily video cap + `concurrency=1` lock |
+| **Hugging Face ZeroGPU** | **300 GPU seconds/day** (resets 24h after first run) | **`300s/day`** shared pool across Wan T2V/I2V & LTX-2.3 + `15` daily video cap + `concurrency=1` lock |
 | **Render Free Backend** | 750 hours/month, 512 MB RAM, 0.1 CPU, 5 GB egress, 15m idle sleep, ephemeral disk | Zero local ML weights; `--workers 1`; bounded memory; DB persistence + startup interrupted-job recovery |
 | **Vercel Hobby Frontend** | 100 GB data transfer/month, 1M CDN requests/month, 100 deploys/day | Personal/non-commercial portfolio build only |
 
@@ -173,7 +173,7 @@ ON CONFLICT (user_id, role) DO NOTHING;
 - **Third-Party Gradio Space Availability:** Video inference depends on external community/partner Gradio Spaces (`HF_VIDEO_SPACE`, `HF_I2V_SPACE`, `HF_LTX_VIDEO_SPACE`). Space IDs can be changed via `.env` / Render environment settings without code modifications.
 - **Burst Rate Limits & Daily Caps:** Per-user burst rate limiting returns `429 Retry-After` (`30 req/60s` on generation + `/auth/sync`; `40 req/60s` on prompt helpers), alongside shared daily image/video/neuron/ZeroGPU caps and a `50 MB/user` storage limit.
 - **`6s` / `8s` Wan Chaining Transition:** Because Wan 2.2 ZeroGPU Spaces cap single generations at `5.0s` (`80` frames @ `16 fps`), `6s` (`3s + 3s`) and `8s` (`4s + 4s`) extract Clip 1's last frame for Clip 2 (I2V) and join with `ffmpeg -c copy`; a subtle transition can appear at the midpoint, and output stays silent `480p`.
-- **LTX-2.3 `1024p (Upscaled)` Ratio Scope:** `1024p (Upscaled)` is `1536×1024` (`3:2`), `1024×1536` (`2:3`), or `1024×1024` (`1:1`) — hidden for `16:9`, `9:16`, `4:3`, and `3:4` to fit safely within the Space's `75s` ZeroGPU execution budget. Currently `4s` only.
+- **LTX-2.3 `1024p (Upscaled)` Ratio Scope:** `1024p (Upscaled)` is `1536×1024` (`3:2`), `1024×1536` (`2:3`), or `1024×1024` (`1:1`) — hidden for `16:9`, `9:16`, `4:3`, and `3:4` to fit safely within the Space's ZeroGPU execution budget (`2s`, `3s`, or `4s`).
 - **Clip Trim Postponed:** Project storyboard assembly and sequential playback are live, while destructive clip trimming (`Clip Trim`) remains disabled and marked **Coming soon**.
 
 ---
@@ -183,7 +183,7 @@ ON CONFLICT (user_id, role) DO NOTHING;
 - **Application Code:** Licensed under the [MIT License](LICENSE) for open portfolio/educational use (zero commercial billing), strictly respecting all upstream free-tier non-commercial and revenue terms.
 - **Wan 2.2 (`Wan-AI/Wan2.2-T2V-A14B` / `I2V-A14B`):** Apache License 2.0.
 - **Black Forest Labs FLUX.1 schnell (`@cf/black-forest-labs/flux-1-schnell`):** Apache License 2.0.
-- **Lightricks LTX-2.3 (`Lightricks/LTX-2-3` / `LTX-2.3`):** **LTX-2 Community License Agreement** — free for research, personal portfolio, and commercial usage under **\$10M USD annual revenue** ([License Text](https://github.com/Lightricks/LTX-2/blob/main/LICENSE-2)).
+- **Lightricks LTX-2.3 (`Upsampler/ltx-video` / `Lightricks/LTX-2.3`):** **LTX-2 Community License Agreement** — free for research, personal portfolio, and commercial usage under **\$10M USD annual revenue** ([License Text](https://github.com/Lightricks/LTX-2/blob/main/LICENSE-2)).
 - **Meta Llama (`llama-3.1-8b-instruct-fast`, `llama-guard-3-8b`, `llama-3.2-11b-vision-instruct`) & FLUX.2 klein (`flux-2-klein-4b`):** Governed by Cloudflare Workers AI & respective Meta Llama Community / BFL Community model licenses (`Llama 3.2 Vision` requires accepting the Meta license once in Cloudflare).
 
 ---
