@@ -100,6 +100,17 @@ def test_postgres_rls_isolates_user_a_from_user_b() -> None:
                 {"pa": project_a, "ua": user_a, "pb": project_b, "ub": user_b, "now": now},
             )
 
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO user_provider_tokens (id, user_id, provider, encrypted_token, created_at, updated_at)
+                    VALUES (:ta, :ua, 'huggingface', 'enc_a', :now, :now),
+                           (:tb, :ub, 'huggingface', 'enc_b', :now, :now)
+                    """
+                ),
+                {"ta": uuid.uuid4(), "ua": user_a, "tb": uuid.uuid4(), "ub": user_b, "now": now},
+            )
+
             # Switch to Supabase authenticated role as User A
             conn.execute(text("SET LOCAL ROLE authenticated"))
             conn.execute(
@@ -127,6 +138,12 @@ def test_postgres_rls_isolates_user_a_from_user_b() -> None:
                 {"ua": user_a, "ub": user_b},
             ).fetchall()
             assert [str(r[0]) for r in visible_projects] == [str(user_a)]
+
+            visible_tokens = conn.execute(
+                text("SELECT user_id FROM user_provider_tokens WHERE user_id IN (:ua, :ub)"),
+                {"ua": user_a, "ub": user_b},
+            ).fetchall()
+            assert [str(r[0]) for r in visible_tokens] == [str(user_a)]
 
             # User A cannot update User B's profile or project
             updated = conn.execute(

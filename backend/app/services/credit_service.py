@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import CreditLedger, CreditWallet, GenerationJob, PricingSetting, SystemSetting
 from app.providers.huggingface import estimate_ltx_gpu_seconds
+from app.services.byok_service import has_user_hf_token
 from app.schemas.auth import WalletOut
 from app.schemas.credits import (
     AppDailyUsageOut,
@@ -574,6 +575,7 @@ def _count_in_flight_hf_gpu_seconds(db: Session, now: datetime) -> int:
         db.scalars(
             select(GenerationJob).where(
                 GenerationJob.job_type.in_(VIDEO_JOB_TYPES),
+                GenerationJob.uses_personal_hf_token.is_(False),
                 GenerationJob.status.in_(
                     ("preparing_prompt", "waiting_in_queue", "generating", "saving")
                 ),
@@ -650,13 +652,14 @@ def _get_daily_limit(db: Session, media_type: str, lock: bool = False) -> int:
 def _count_daily_generations(db: Session, media_type: str, now: datetime) -> int:
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     job_types = IMAGE_JOB_TYPES if media_type == "image" else VIDEO_JOB_TYPES
-    count = db.scalar(
-        select(func.count(GenerationJob.id)).where(
-            GenerationJob.job_type.in_(job_types),
-            GenerationJob.status.in_(QUOTA_COUNTED_STATUSES),
-            GenerationJob.created_at >= day_start,
-        )
-    )
+    filters = [
+        GenerationJob.job_type.in_(job_types),
+        GenerationJob.status.in_(QUOTA_COUNTED_STATUSES),
+        GenerationJob.created_at >= day_start,
+    ]
+    if media_type == "video":
+        filters.append(GenerationJob.uses_personal_hf_token.is_(False))
+    count = db.scalar(select(func.count(GenerationJob.id)).where(*filters))
     return int(count or 0)
 
 
@@ -888,11 +891,21 @@ def quote_generation(
     user_id: uuid.UUID,
     req: QuoteRequest,
     now: datetime | None = None,
+    *,
+    uses_personal_hf_token: bool | None = None,
 ) -> QuoteResponse:
     """Compute authoritative backend credit quote, affordability, and app-wide quota status."""
     current_time = _to_utc(now) if now else datetime.now(timezone.utc)
     pricing_key = _resolve_pricing_key(req)
     pricing = _get_active_pricing_row(db, pricing_key)
+
+    using_personal_hf = (
+        bool(uses_personal_hf_token)
+        if uses_personal_hf_token is not None
+        else (req.media_type == "video" and has_user_hf_token(db, user_id=user_id))
+    )
+    if req.media_type != "video":
+        using_personal_hf = False
 
     balances = get_credit_balances(db, user_id, now=current_time)
     wallet = balances.video if req.media_type == "video" else balances.image
@@ -921,10 +934,13 @@ def quote_generation(
 
     can_afford = wallet.balance >= pricing.credit_cost
     neuron_quota_ok = (req.media_type != "image") or (cf_used + needed_neurons <= cf_limit)
-    gpu_quota_ok = (req.media_type != "video") or (
-        hf_used + in_flight_gpu + needed_gpu_seconds <= hf_limit
+    gpu_quota_ok = (
+        (req.media_type != "video")
+        or using_personal_hf
+        or (hf_used + in_flight_gpu + needed_gpu_seconds <= hf_limit)
     )
-    quota_available = (daily_used < daily_limit) and neuron_quota_ok and gpu_quota_ok
+    daily_quota_ok = using_personal_hf or (daily_used < daily_limit)
+    quota_available = daily_quota_ok and neuron_quota_ok and gpu_quota_ok
 
     reason: str | None = None
     if not quota_available:
@@ -947,6 +963,7 @@ def quote_generation(
         cf_neurons_limit=cf_limit,
         hf_gpu_seconds_used=hf_used,
         hf_gpu_seconds_limit=hf_limit,
+        using_personal_hf_token=using_personal_hf,
     )
 
 
@@ -965,6 +982,7 @@ def reserve_generation_credits(
     idempotency_key: str,
     project_id: uuid.UUID | None = None,
     job_type_override: str | None = None,
+    uses_personal_hf_token: bool = False,
     now: datetime | None = None,
 ) -> tuple[GenerationJob, int, bool]:
     """
@@ -987,6 +1005,7 @@ def reserve_generation_credits(
     pricing = _get_active_pricing_row(db, pricing_key)
     wallet_type = quote_req.media_type
     job_type = job_type_override or _job_type_for_quote(quote_req)
+    personal_hf = (wallet_type == "video") and bool(uses_personal_hf_token)
 
     with _dialect_write_guard(db):
         existing_job = db.scalar(
@@ -1001,14 +1020,15 @@ def reserve_generation_credits(
             )
             return existing_job, int(wallet.balance if wallet else 0), True
 
-        # Check app-wide daily generation limit with lock on system_settings
-        daily_limit = _get_daily_limit(db, wallet_type, lock=True)
-        daily_used = _count_daily_generations(db, wallet_type, current_time)
-        if daily_used >= daily_limit:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=QUOTA_EXCEEDED_MESSAGE,
-            )
+        # Check app-wide daily generation limit with lock on system_settings (bypassed for video BYOK)
+        if not personal_hf:
+            daily_limit = _get_daily_limit(db, wallet_type, lock=True)
+            daily_used = _count_daily_generations(db, wallet_type, current_time)
+            if daily_used >= daily_limit:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=QUOTA_EXCEEDED_MESSAGE,
+                )
 
         neuron_category, gen_neurons = _cf_neurons_for_quote(quote_req)
         if wallet_type == "image" and gen_neurons > 0:
@@ -1021,7 +1041,7 @@ def reserve_generation_credits(
                 )
 
         _, gen_gpu_seconds = _hf_gpu_seconds_for_quote(quote_req, job_type_override=job_type)
-        if wallet_type == "video" and gen_gpu_seconds > 0:
+        if wallet_type == "video" and gen_gpu_seconds > 0 and not personal_hf:
             hf_limit = get_hf_gpu_seconds_limit(db, lock=True)
             hf_used, _ = get_hf_gpu_seconds_usage(db, now=current_time, lock=True)
             in_flight_gpu = _count_in_flight_hf_gpu_seconds(db, current_time)
@@ -1083,14 +1103,16 @@ def reserve_generation_credits(
                 job_type=job_type,
                 status="preparing_prompt",
                 original_prompt=original_prompt,
+                uses_personal_hf_token=personal_hf,
                 settings_json={
                     "pricing_key": pricing_key,
                     **quote_req.model_dump(exclude_none=True, exclude={"job_type"}),
                     **(
                         {"estimated_gpu_seconds": gen_gpu_seconds}
-                        if wallet_type == "video" and gen_gpu_seconds > 0
+                        if wallet_type == "video" and gen_gpu_seconds > 0 and not personal_hf
                         else {}
                     ),
+                    **({"used_personal_hf_token": True} if personal_hf else {}),
                 },
                 credit_cost=pricing.credit_cost,
                 refunded=False,

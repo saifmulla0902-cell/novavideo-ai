@@ -12,6 +12,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
+from app.core.crypto import BYOKCryptoError, BYOKNotConfiguredError, redact_hf_tokens
+from app.services.byok_service import get_user_decrypted_hf_token, has_user_hf_token
 from app.db.models import (
     CreditWallet,
     GenerationJob,
@@ -204,15 +206,80 @@ def get_image_capabilities(
     )
 
 
+def _provider_configured_for_user(
+    provider: VideoProvider | None,
+    *,
+    has_personal_token: bool,
+) -> bool:
+    if provider is None:
+        return False
+    if has_personal_token:
+        has_space = getattr(provider, "has_space_configured", None)
+        if callable(has_space):
+            return bool(has_space())
+    return provider.is_configured()
+
+
+def _bind_hf_token_for_job(
+    provider: VideoProvider | None,
+    *,
+    personal_hf_token: str | None,
+    requires_personal: bool,
+) -> VideoProvider | None:
+    if provider is None:
+        return None
+    if not requires_personal:
+        return provider
+    if not personal_hf_token:
+        raise ProviderExecutionError(
+            "Personal Hugging Face token was removed or unavailable before processing. Reserved credits were refunded."
+        )
+    binder = getattr(provider, "with_hf_token", None)
+    if callable(binder):
+        return binder(personal_hf_token, is_personal=True)
+    return provider
+
+
+def _resolve_personal_hf_token_for_submit(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    settings: Settings | None = None,
+) -> str | None:
+    resolved_settings = settings or get_settings()
+    try:
+        return get_user_decrypted_hf_token(db, user_id=user_id, settings=resolved_settings)
+    except BYOKNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Personal Hugging Face token encryption is not configured on the server. "
+                "No credits were charged."
+            ),
+        ) from exc
+    except BYOKCryptoError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "Saved personal Hugging Face token could not be decrypted. "
+                "Please delete and re-save it in Settings. No credits were charged."
+            ),
+        ) from exc
+
+
 def _supported_video_durations(
     video_provider: VideoProvider,
     video_i2v_provider: VideoProvider | None,
+    *,
+    has_personal_token: bool = False,
 ) -> list[int]:
     durations = list(video_provider.capabilities().supported_durations)
     if (
         video_provider.supports_clip_chaining()
+        and _provider_configured_for_user(
+            video_i2v_provider, has_personal_token=has_personal_token
+        )
         and video_i2v_provider is not None
-        and video_i2v_provider.is_configured()
         and video_i2v_provider.supports_clip_chaining()
         and is_ffmpeg_available()
     ):
@@ -222,10 +289,16 @@ def _supported_video_durations(
     return durations
 
 
-def _supported_i2v_durations(video_i2v_provider: VideoProvider) -> list[int]:
+def _supported_i2v_durations(
+    video_i2v_provider: VideoProvider,
+    *,
+    has_personal_token: bool = False,
+) -> list[int]:
     durations = list(video_i2v_provider.i2v_capabilities().supported_durations)
     if (
-        video_i2v_provider.is_configured()
+        _provider_configured_for_user(
+            video_i2v_provider, has_personal_token=has_personal_token
+        )
         and video_i2v_provider.supports_clip_chaining()
         and is_ffmpeg_available()
     ):
@@ -248,11 +321,14 @@ def _build_ltx_engine_capabilities(
     *,
     is_i2v: bool = False,
     vision_configured: bool = True,
+    has_personal_token: bool = False,
 ) -> VideoEngineCapabilitiesOut | None:
     if ltx_video_provider is None:
         return None
     caps = ltx_video_provider.i2v_capabilities() if is_i2v else ltx_video_provider.capabilities()
-    configured = ltx_video_provider.is_configured() and (vision_configured if is_i2v else True)
+    configured = _provider_configured_for_user(
+        ltx_video_provider, has_personal_token=has_personal_token
+    ) and (vision_configured if is_i2v else True)
     ltx_keys = [
         f"video_{dur}s_{res}_audio"
         for dur in (2, 3, 4)
@@ -335,9 +411,16 @@ def get_video_capabilities(
     ltx_video_provider: VideoProvider | None = None,
 ) -> VideoCapabilitiesResponse:
     caps = video_provider.capabilities()
-    configured = video_provider.is_configured()
-    supported_durations = _supported_video_durations(video_provider, video_i2v_provider)
-    ltx_caps = _build_ltx_engine_capabilities(db, ltx_video_provider, is_i2v=False)
+    has_personal = has_user_hf_token(db, user_id=user_id)
+    configured = _provider_configured_for_user(
+        video_provider, has_personal_token=has_personal
+    )
+    supported_durations = _supported_video_durations(
+        video_provider, video_i2v_provider, has_personal_token=has_personal
+    )
+    ltx_caps = _build_ltx_engine_capabilities(
+        db, ltx_video_provider, is_i2v=False, has_personal_token=has_personal
+    )
     profile = db.scalar(select(Profile).where(Profile.id == user_id))
     used_bytes = int(profile.storage_used_bytes if profile else 0)
     cap_bytes = get_per_user_storage_cap_bytes(db)
@@ -370,6 +453,7 @@ def get_video_capabilities(
         storage_used_bytes=used_bytes,
         storage_cap_bytes=cap_bytes,
         ltx=ltx_caps,
+        using_personal_hf_token=has_personal,
     )
 
 
@@ -381,11 +465,21 @@ def get_video_i2v_capabilities(
     ltx_video_provider: VideoProvider | None = None,
 ) -> VideoI2VCapabilitiesResponse:
     caps = video_i2v_provider.i2v_capabilities()
-    supported_durations = _supported_i2v_durations(video_i2v_provider)
+    has_personal = has_user_hf_token(db, user_id=user_id)
+    i2v_ok = _provider_configured_for_user(
+        video_i2v_provider, has_personal_token=has_personal
+    )
+    supported_durations = _supported_i2v_durations(
+        video_i2v_provider, has_personal_token=has_personal
+    )
     vision_ok = vision_provider.is_vision_safety_configured()
-    configured = video_i2v_provider.is_configured() and vision_ok
+    configured = i2v_ok and vision_ok
     ltx_caps = _build_ltx_engine_capabilities(
-        db, ltx_video_provider, is_i2v=True, vision_configured=vision_ok
+        db,
+        ltx_video_provider,
+        is_i2v=True,
+        vision_configured=vision_ok,
+        has_personal_token=has_personal,
     )
     vision_model = vision_provider.edit_capabilities().vision_safety_model
     profile = db.scalar(select(Profile).where(Profile.id == user_id))
@@ -401,11 +495,12 @@ def get_video_i2v_capabilities(
             resolution="480p",
             job_type="image_to_video",
         ),
+        uses_personal_hf_token=has_personal,
     )
 
     if configured:
         msg = f"Hugging Face ZeroGPU Space ({caps.model_id}) and vision safety check are ready."
-    elif not video_i2v_provider.is_configured():
+    elif not i2v_ok:
         msg = "Image-to-Video provider is not configured yet (HF_TOKEN / HF_I2V_SPACE)."
     else:
         msg = "Uploaded image safety check is unavailable. Configure Cloudflare vision safety first."
@@ -437,6 +532,7 @@ def get_video_i2v_capabilities(
         storage_used_bytes=used_bytes,
         storage_cap_bytes=cap_bytes,
         ltx=ltx_caps,
+        using_personal_hf_token=has_personal,
     )
 
 
@@ -662,10 +758,16 @@ def _preflight_and_moderate(
     negative_prompt: str | None,
     project_id: uuid.UUID | None,
     prompt_assistant: ImageProvider | None,
+    uses_personal_hf_token: bool = False,
 ) -> tuple[Project, NormalizedPromptResult]:
     original_prompt = clean_prompt_text(raw_prompt)
 
-    quote = quote_generation(db, user_id, quote_req)
+    quote = quote_generation(
+        db,
+        user_id,
+        quote_req,
+        uses_personal_hf_token=uses_personal_hf_token,
+    )
     if not quote.quota_available:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -892,6 +994,7 @@ def submit_video_generation(
     prompt_assistant: ImageProvider | None = None,
     video_i2v_provider: VideoProvider | None = None,
     ltx_video_provider: VideoProvider | None = None,
+    settings: Settings | None = None,
 ) -> tuple[GenerationCreateResponse, bool]:
     """
     Validate requested video settings against live Space capabilities, run safety moderation &
@@ -899,7 +1002,14 @@ def submit_video_generation(
     """
     engine = payload.engine
     active_provider = ltx_video_provider if engine == "ltx" else video_provider
-    if active_provider is None or not active_provider.is_configured():
+    personal_hf_token = _resolve_personal_hf_token_for_submit(
+        db, user_id=user_id, settings=settings
+    )
+    uses_personal_hf = personal_hf_token is not None
+
+    if not _provider_configured_for_user(
+        active_provider, has_personal_token=uses_personal_hf
+    ):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="AI generation provider is not configured yet.",
@@ -921,7 +1031,9 @@ def submit_video_generation(
     supported_durations = (
         list(caps.supported_durations)
         if engine == "ltx"
-        else _supported_video_durations(active_provider, video_i2v_provider)
+        else _supported_video_durations(
+            active_provider, video_i2v_provider, has_personal_token=uses_personal_hf
+        )
     )
     if payload.duration_seconds not in supported_durations:
         raise HTTPException(
@@ -1000,6 +1112,7 @@ def submit_video_generation(
         negative_prompt=clean_neg,
         project_id=payload.project_id,
         prompt_assistant=prompt_assistant,
+        uses_personal_hf_token=uses_personal_hf,
     )
     if clean_enhanced and clean_enhanced.lower() != normalized_res.normalized_prompt.lower():
         mod_client = (
@@ -1034,6 +1147,7 @@ def submit_video_generation(
         idempotency_key=cleaned_key,
         project_id=target_project.id,
         job_type_override="text_to_video",
+        uses_personal_hf_token=uses_personal_hf,
     )
 
     if not replayed:
@@ -1202,6 +1316,8 @@ def _handle_worker_exception(
     uploaded_path: str | None,
     start_monotonic: float,
     storage_service: StorageService,
+    uses_personal_hf_token: bool = False,
+    scrub_token: str | None = None,
 ) -> None:
     db.rollback()
     if uploaded_path is not None:
@@ -1211,9 +1327,20 @@ def _handle_worker_exception(
             logger.warning("Orphan object cleanup failed for %s: %s", uploaded_path, cleanup_exc)
 
     if isinstance(exc, ProviderQuotaError):
-        error_msg = QUOTA_EXCEEDED_MESSAGE
+        if uses_personal_hf_token:
+            raw_msg = redact_hf_tokens(str(exc), extra_token=scrub_token).strip()
+            error_msg = (
+                raw_msg
+                if "personal" in raw_msg.lower()
+                else (
+                    "Your personal Hugging Face ZeroGPU quota is exhausted for today. "
+                    "Try again later or remove your token in Settings. Reserved credits were refunded."
+                )
+            )
+        else:
+            error_msg = QUOTA_EXCEEDED_MESSAGE
     elif isinstance(exc, (ProviderNotConfiguredError, ProviderError, StorageError)):
-        error_msg = str(exc)
+        error_msg = redact_hf_tokens(str(exc), extra_token=scrub_token)
     else:
         logger.exception("Unexpected error processing generation job %s", job_id)
         error_msg = "Unexpected server error during generation. Reserved credits refunded."
@@ -1605,15 +1732,22 @@ def submit_video_i2v_generation(
     vision_client: ImageProvider,
     storage_service: StorageService,
     ltx_video_provider: VideoProvider | None = None,
+    settings: Settings | None = None,
 ) -> tuple[GenerationCreateResponse, bool, bytes]:
     """
     Validate uploaded image, user rights checkbox, Space capabilities, and fail-closed
     vision + prompt safety BEFORE reserving credits, then queue sequential I2V worker.
     """
     active_provider = ltx_video_provider if engine == "ltx" else video_i2v_provider
+    personal_hf_token = _resolve_personal_hf_token_for_submit(
+        db, user_id=user_id, settings=settings
+    )
+    uses_personal_hf = personal_hf_token is not None
+
     if (
-        active_provider is None
-        or not active_provider.is_configured()
+        not _provider_configured_for_user(
+            active_provider, has_personal_token=uses_personal_hf
+        )
         or not vision_client.is_vision_safety_configured()
     ):
         raise HTTPException(
@@ -1646,7 +1780,9 @@ def submit_video_i2v_generation(
     supported_durations = (
         list(caps.supported_durations)
         if engine == "ltx"
-        else _supported_i2v_durations(active_provider)
+        else _supported_i2v_durations(
+            active_provider, has_personal_token=uses_personal_hf
+        )
     )
     if duration_seconds not in supported_durations:
         raise HTTPException(
@@ -1764,7 +1900,12 @@ def submit_video_i2v_generation(
         job_type="image_to_video",
         steps=steps,
     )
-    quote = quote_generation(db, user_id, quote_req)
+    quote = quote_generation(
+        db,
+        user_id,
+        quote_req,
+        uses_personal_hf_token=uses_personal_hf,
+    )
     if not quote.quota_available:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -1809,6 +1950,7 @@ def submit_video_i2v_generation(
         idempotency_key=cleaned_key,
         project_id=target_project.id,
         job_type_override="image_to_video",
+        uses_personal_hf_token=uses_personal_hf,
     )
 
     if not replayed:
@@ -1981,15 +2123,23 @@ def _run_locked_video_worker(
     session_factory: sessionmaker[Session],
     storage_service: StorageService,
     execute_provider: Callable[
-        [GenerationJob, Callable[[str], None], Callable[[int], None], Callable[[], None]],
+        [
+            GenerationJob,
+            Callable[[str], None],
+            Callable[[int], None],
+            Callable[[], None],
+            str | None,
+        ],
         VideoGenerationOutput,
     ],
+    settings: Settings | None = None,
 ) -> None:
     """Shared sequential ZeroGPU worker wrapper ensuring lock=1, actual GPU usage tracking, and single refund."""
     start_monotonic = time.monotonic()
     uploaded_path: str | None = None
     spent_gpu_seconds = 0
     lock_acquired = _VIDEO_PROVIDER_LOCK.acquire(timeout=VIDEO_QUEUE_WAIT_SECONDS)
+    resolved_settings = settings or get_settings()
 
     def _add_spent_gpu(secs: int) -> None:
         nonlocal spent_gpu_seconds
@@ -1998,16 +2148,35 @@ def _run_locked_video_worker(
     try:
         with session_factory() as db:
             job_type_for_quota = "text_to_video"
+            is_personal_hf = False
+            personal_hf_token: str | None = None
             try:
                 job = db.scalar(select(GenerationJob).where(GenerationJob.id == job_id))
                 if job is None or job.status not in IN_FLIGHT_STATUSES:
                     return
                 job_type_for_quota = job.job_type
+                is_personal_hf = bool(job.uses_personal_hf_token)
 
                 if not lock_acquired:
                     raise ProviderExecutionError(
                         "Video queue timed out waiting for previous job to finish. Credits refunded."
                     )
+
+                if is_personal_hf:
+                    try:
+                        personal_hf_token = get_user_decrypted_hf_token(
+                            db, user_id=job.user_id, settings=resolved_settings
+                        )
+                    except BYOKCryptoError as exc:
+                        raise ProviderExecutionError(
+                            "Saved personal Hugging Face token could not be decrypted. "
+                            "Please delete and re-save it in Settings. Reserved credits were refunded."
+                        ) from exc
+                    if not personal_hf_token:
+                        raise ProviderExecutionError(
+                            "Personal Hugging Face token was removed before processing started. "
+                            "Reserved credits were refunded."
+                        )
 
                 now = datetime.now(timezone.utc)
                 job.status = "waiting_in_queue"
@@ -2041,14 +2210,16 @@ def _run_locked_video_worker(
                 db.commit()
 
                 infer_start = time.monotonic()
-                output = execute_provider(job, _on_status, _add_spent_gpu, _touch_heartbeat)
+                output = execute_provider(
+                    job, _on_status, _add_spent_gpu, _touch_heartbeat, personal_hf_token
+                )
                 if spent_gpu_seconds == 0:
                     spent_gpu_seconds = (
                         int(output.gpu_seconds_used)
                         if output.gpu_seconds_used is not None
                         else max(1, int(round(time.monotonic() - infer_start)))
                     )
-                if spent_gpu_seconds > 0:
+                if spent_gpu_seconds > 0 and not is_personal_hf:
                     record_hf_gpu_seconds_usage(
                         db,
                         category=job.job_type,
@@ -2076,7 +2247,7 @@ def _run_locked_video_worker(
                     storage_service=storage_service,
                 )
             except Exception as exc:
-                if spent_gpu_seconds > 0:
+                if spent_gpu_seconds > 0 and not is_personal_hf:
                     try:
                         record_hf_gpu_seconds_usage(
                             db,
@@ -2092,6 +2263,8 @@ def _run_locked_video_worker(
                     uploaded_path=uploaded_path,
                     start_monotonic=start_monotonic,
                     storage_service=storage_service,
+                    uses_personal_hf_token=is_personal_hf,
+                    scrub_token=personal_hf_token,
                 )
     finally:
         if lock_acquired:
@@ -2106,6 +2279,7 @@ def _execute_chained_second_clip_and_join(
     total_duration: int,
     resolution: str,
     video_i2v_provider: VideoProvider | None,
+    has_personal_token: bool = False,
     on_status: Callable[[str], None],
     add_spent_gpu: Callable[[int], None],
     touch_heartbeat: Callable[[], None],
@@ -2114,7 +2288,9 @@ def _execute_chained_second_clip_and_join(
     Extend Clip 1 (3s or 4s) to 6s or 8s without slowing or looping:
     extract Clip 1's last frame -> generate Clip 2 via I2V -> join with ffmpeg.
     """
-    if video_i2v_provider is None or not video_i2v_provider.is_configured():
+    if not _provider_configured_for_user(
+        video_i2v_provider, has_personal_token=has_personal_token
+    ):
         raise ProviderNotConfiguredError(
             "Image-to-Video Space is unavailable for multi-clip 6s/8s video chaining."
         )
@@ -2197,6 +2373,7 @@ def process_video_generation_job(
     storage_service: StorageService,
     video_i2v_provider: VideoProvider | None = None,
     ltx_video_provider: VideoProvider | None = None,
+    settings: Settings | None = None,
 ) -> None:
     """
     Execute a queued Text-to-Video job strictly one provider job at a time via
@@ -2208,6 +2385,7 @@ def process_video_generation_job(
         on_status: Callable[[str], None],
         add_spent_gpu: Callable[[int], None],
         touch_heartbeat: Callable[[], None],
+        personal_hf_token: str | None,
     ) -> VideoGenerationOutput:
         settings_dict = job.settings_json or {}
         engine = str(settings_dict.get("engine") or "wan")
@@ -2227,11 +2405,19 @@ def process_video_generation_job(
             if (engine == "ltx" and ltx_video_provider is not None)
             else video_provider
         )
+        bound_provider = _bind_hf_token_for_job(
+            active_provider,
+            personal_hf_token=personal_hf_token,
+            requires_personal=bool(job.uses_personal_hf_token),
+        )
+        if bound_provider is None:
+            raise ProviderNotConfiguredError("AI generation provider is not configured yet.")
+
         is_chained = engine == "wan" and total_duration in (6, 8)
         clip1_duration = total_duration // 2 if is_chained else total_duration
 
         clip1_start = time.monotonic()
-        clip1_output = active_provider.generate_video(
+        clip1_output = bound_provider.generate_video(
             VideoGenerationInput(
                 original_prompt=job.original_prompt,
                 normalized_prompt=job.normalized_prompt or job.original_prompt,
@@ -2256,13 +2442,34 @@ def process_video_generation_job(
         if not is_chained:
             return clip1_output
 
+        bound_i2v_provider = video_i2v_provider
+        if job.uses_personal_hf_token:
+            with session_factory() as check_db:
+                try:
+                    latest_personal = get_user_decrypted_hf_token(
+                        check_db,
+                        user_id=job.user_id,
+                        settings=(settings or get_settings()),
+                    )
+                except BYOKCryptoError as exc:
+                    raise ProviderExecutionError(
+                        "Saved personal Hugging Face token could not be decrypted. "
+                        "Please delete and re-save it in Settings. Reserved credits were refunded."
+                    ) from exc
+            bound_i2v_provider = _bind_hf_token_for_job(
+                video_i2v_provider,
+                personal_hf_token=latest_personal,
+                requires_personal=True,
+            )
+
         return _execute_chained_second_clip_and_join(
             job=job,
             clip1_output=clip1_output,
             half_duration=clip1_duration,
             total_duration=total_duration,
             resolution=resolution,
-            video_i2v_provider=video_i2v_provider,
+            video_i2v_provider=bound_i2v_provider,
+            has_personal_token=bool(job.uses_personal_hf_token),
             on_status=on_status,
             add_spent_gpu=add_spent_gpu,
             touch_heartbeat=touch_heartbeat,
@@ -2273,6 +2480,7 @@ def process_video_generation_job(
         session_factory=session_factory,
         storage_service=storage_service,
         execute_provider=_exec,
+        settings=settings,
     )
 
 
@@ -2284,6 +2492,7 @@ def process_video_i2v_generation_job(
     storage_service: StorageService,
     source_image_bytes: bytes,
     ltx_video_provider: VideoProvider | None = None,
+    settings: Settings | None = None,
 ) -> None:
     """
     Execute a queued Image-to-Video job strictly one provider job at a time via
@@ -2295,6 +2504,7 @@ def process_video_i2v_generation_job(
         on_status: Callable[[str], None],
         add_spent_gpu: Callable[[int], None],
         touch_heartbeat: Callable[[], None],
+        personal_hf_token: str | None,
     ) -> VideoGenerationOutput:
         settings_dict = job.settings_json or {}
         engine = str(settings_dict.get("engine") or "wan")
@@ -2314,6 +2524,14 @@ def process_video_i2v_generation_job(
             if (engine == "ltx" and ltx_video_provider is not None)
             else video_i2v_provider
         )
+        bound_provider = _bind_hf_token_for_job(
+            active_provider,
+            personal_hf_token=personal_hf_token,
+            requires_personal=bool(job.uses_personal_hf_token),
+        )
+        if bound_provider is None:
+            raise ProviderNotConfiguredError("Image-to-Video provider is not configured yet.")
+
         is_chained = engine == "wan" and total_duration in (6, 8)
         clip1_duration = total_duration // 2 if is_chained else total_duration
 
@@ -2326,7 +2544,7 @@ def process_video_i2v_generation_job(
                 tmp_path = tmp_file.name
 
             clip1_start = time.monotonic()
-            clip1_output = active_provider.generate_image_to_video(
+            clip1_output = bound_provider.generate_image_to_video(
                 VideoGenerationInput(
                     original_prompt=job.original_prompt,
                     normalized_prompt=job.normalized_prompt or job.original_prompt,
@@ -2358,13 +2576,34 @@ def process_video_i2v_generation_job(
         if not is_chained:
             return clip1_output
 
+        bound_i2v_provider = video_i2v_provider
+        if job.uses_personal_hf_token:
+            with session_factory() as check_db:
+                try:
+                    latest_personal = get_user_decrypted_hf_token(
+                        check_db,
+                        user_id=job.user_id,
+                        settings=(settings or get_settings()),
+                    )
+                except BYOKCryptoError as exc:
+                    raise ProviderExecutionError(
+                        "Saved personal Hugging Face token could not be decrypted. "
+                        "Please delete and re-save it in Settings. Reserved credits were refunded."
+                    ) from exc
+            bound_i2v_provider = _bind_hf_token_for_job(
+                video_i2v_provider,
+                personal_hf_token=latest_personal,
+                requires_personal=True,
+            )
+
         return _execute_chained_second_clip_and_join(
             job=job,
             clip1_output=clip1_output,
             half_duration=clip1_duration,
             total_duration=total_duration,
             resolution=resolution,
-            video_i2v_provider=video_i2v_provider,
+            video_i2v_provider=bound_i2v_provider,
+            has_personal_token=bool(job.uses_personal_hf_token),
             on_status=on_status,
             add_spent_gpu=add_spent_gpu,
             touch_heartbeat=touch_heartbeat,
@@ -2375,6 +2614,7 @@ def process_video_i2v_generation_job(
         session_factory=session_factory,
         storage_service=storage_service,
         execute_provider=_exec,
+        settings=settings,
     )
 
 

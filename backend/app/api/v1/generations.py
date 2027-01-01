@@ -15,6 +15,7 @@ from fastapi import (
 )
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.config import Settings, get_settings
 from app.core.rate_limit import enforce_generation_rate_limit
 from app.core.security import AuthenticatedUser, get_current_user
 from app.db.session import get_db
@@ -232,6 +233,7 @@ def create_video_generation(
     prompt_assistant: ImageProvider = Depends(get_prompt_assistant),
     storage_service: StorageService = Depends(get_storage_service),
     session_factory: sessionmaker[Session] = Depends(get_session_factory),
+    settings: Settings = Depends(get_settings),
 ) -> GenerationCreateResponse:
     """Queue a persistent Text-to-Video generation job executed sequentially (concurrency=1)."""
     response, should_enqueue = submit_video_generation(
@@ -244,6 +246,7 @@ def create_video_generation(
         prompt_assistant=prompt_assistant,
         video_i2v_provider=video_i2v_provider,
         ltx_video_provider=ltx_video_provider,
+        settings=settings,
     )
     if should_enqueue:
         background_tasks.add_task(
@@ -254,6 +257,7 @@ def create_video_generation(
             storage_service=storage_service,
             video_i2v_provider=video_i2v_provider,
             ltx_video_provider=ltx_video_provider,
+            settings=settings,
         )
     return response
 
@@ -287,6 +291,7 @@ async def create_video_i2v_generation(
     vision_provider: ImageProvider = Depends(get_image_provider),
     storage_service: StorageService = Depends(get_storage_service),
     session_factory: sessionmaker[Session] = Depends(get_session_factory),
+    settings: Settings = Depends(get_settings),
 ) -> GenerationCreateResponse:
     """Queue a persistent Image-to-Video generation job executed sequentially (concurrency=1)."""
     raw_bytes = await image.read(MAX_UPLOAD_IMAGE_BYTES + 1)
@@ -317,6 +322,7 @@ async def create_video_i2v_generation(
         vision_client=vision_provider,
         storage_service=storage_service,
         ltx_video_provider=ltx_video_provider,
+        settings=settings,
     )
     if should_enqueue:
         background_tasks.add_task(
@@ -327,6 +333,7 @@ async def create_video_i2v_generation(
             storage_service=storage_service,
             source_image_bytes=prepared_bytes,
             ltx_video_provider=ltx_video_provider,
+            settings=settings,
         )
     return response
 

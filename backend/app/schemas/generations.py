@@ -85,6 +85,7 @@ class VideoCapabilitiesResponse(BaseModel):
     storage_used_bytes: int
     storage_cap_bytes: int
     ltx: VideoEngineCapabilitiesOut | None = None
+    using_personal_hf_token: bool = False
 
 
 class VideoI2VCapabilitiesResponse(BaseModel):
@@ -114,6 +115,7 @@ class VideoI2VCapabilitiesResponse(BaseModel):
     storage_used_bytes: int
     storage_cap_bytes: int
     ltx: VideoEngineCapabilitiesOut | None = None
+    using_personal_hf_token: bool = False
 
 
 class ImageGenerationRequest(BaseModel):

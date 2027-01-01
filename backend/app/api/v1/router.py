@@ -9,6 +9,7 @@ from app.api.v1.history import router as history_router
 from app.api.v1.media import router as media_router
 from app.api.v1.projects import router as projects_router
 from app.api.v1.prompts import router as prompts_router
+from app.api.v1.settings import router as settings_router
 
 api_v1_router = APIRouter()
 api_v1_router.include_router(health_router)
@@ -19,4 +20,5 @@ api_v1_router.include_router(media_router)
 api_v1_router.include_router(projects_router)
 api_v1_router.include_router(history_router)
 api_v1_router.include_router(prompts_router)
+api_v1_router.include_router(settings_router)
 api_v1_router.include_router(admin_router)

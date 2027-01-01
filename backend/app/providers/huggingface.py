@@ -1,4 +1,5 @@
 from collections.abc import Callable
+import copy
 import inspect
 import logging
 import math
@@ -11,6 +12,7 @@ import httpx
 from PIL import Image
 
 from app.core.config import Settings
+from app.core.crypto import redact_hf_tokens
 from app.providers.base import (
     ProviderExecutionError,
     ProviderNotConfiguredError,
@@ -32,6 +34,18 @@ QUOTA_PHRASES = (
     "too many requests",
     "rate limit",
     "429",
+)
+
+AUTH_ERROR_PHRASES = (
+    "401 unauthorized",
+    "403 forbidden",
+    "invalid credentials",
+    "invalid token",
+    "expired token",
+    "bad credentials",
+    "authentication failed",
+    "access token is invalid",
+    "unauthorized",
 )
 
 UNAVAILABLE_SPACE_STAGES = {
@@ -185,12 +199,37 @@ class _HuggingFaceZeroGPUBase(VideoProvider):
         timeout_seconds: int,
         http_client: httpx.Client | None = None,
         gradio_client_factory: Callable[[str, str], Any] | None = None,
+        is_personal_token: bool = False,
     ) -> None:
         self._hf_token = (hf_token or "").strip()
         self._space_id = (space_id or "").strip()
         self._timeout_seconds = max(60, int(timeout_seconds))
         self._http_client = http_client
         self._gradio_client_factory = gradio_client_factory
+        self._is_personal_token = bool(is_personal_token)
+
+    def has_space_configured(self) -> bool:
+        return bool(self._space_id)
+
+    def with_hf_token(
+        self,
+        hf_token: str,
+        *,
+        is_personal: bool = True,
+    ) -> "_HuggingFaceZeroGPUBase":
+        """Return a shallow clone bound to a caller-supplied HF token without mutating the shared singleton."""
+        clone = copy.copy(self)
+        clone._hf_token = (hf_token or "").strip()
+        clone._is_personal_token = bool(is_personal)
+        return clone
+
+    def _classify_error(self, exc: Exception) -> Exception:
+        return _classify_gradio_error(
+            exc,
+            self._space_id,
+            self._hf_token,
+            is_personal_token=self._is_personal_token,
+        )
 
     @property
     def provider_name(self) -> str:
@@ -226,10 +265,20 @@ class _HuggingFaceZeroGPUBase(VideoProvider):
                 f"Configured video Space '{self._space_id}' was not found on Hugging Face."
             )
         if resp.status_code in (401, 403):
+            if self._is_personal_token:
+                raise ProviderExecutionError(
+                    "Your personal Hugging Face token is invalid or lacks Read access. "
+                    "Update or delete it in Settings. Reserved credits were refunded."
+                )
             raise ProviderExecutionError(
                 "Hugging Face authentication failed. Verify HF_TOKEN has Read access."
             )
         if resp.status_code == 429:
+            if self._is_personal_token:
+                raise ProviderQuotaError(
+                    "Your personal Hugging Face ZeroGPU quota is exhausted for today. "
+                    "Try again later or remove your token in Settings. Reserved credits were refunded."
+                )
             raise ProviderQuotaError("Today's free GPU quota is finished. Please try again later.")
         if resp.status_code >= 400:
             raise ProviderExecutionError(
@@ -261,13 +310,13 @@ class _HuggingFaceZeroGPUBase(VideoProvider):
         try:
             return Client(self._space_id, verbose=False, **kwargs)
         except Exception as exc:
-            raise _classify_gradio_error(exc, self._space_id, self._hf_token) from exc
+            raise self._classify_error(exc) from exc
 
     def _fetch_generate_video_params(self, client: Any) -> list[dict[str, Any]]:
         try:
             api_info = client.view_api(all_endpoints=False, print_info=False, return_format="dict")
         except Exception as exc:
-            raise _classify_gradio_error(exc, self._space_id, self._hf_token) from exc
+            raise self._classify_error(exc) from exc
 
         named = (api_info or {}).get("named_endpoints") or {}
         if "/generate_video" not in named:
@@ -316,7 +365,7 @@ class _HuggingFaceZeroGPUBase(VideoProvider):
         try:
             raw_result = gradio_job.result(timeout=15)
         except Exception as exc:
-            raise _classify_gradio_error(exc, self._space_id, self._hf_token) from exc
+            raise self._classify_error(exc) from exc
 
         video_path = _extract_video_path(raw_result)
         try:
@@ -497,7 +546,7 @@ class HuggingFaceWanVideoProvider(_HuggingFaceZeroGPUBase):
                 api_name="/generate_video",
             )
         except Exception as exc:
-            raise _classify_gradio_error(exc, self._space_id, self._hf_token) from exc
+            raise self._classify_error(exc) from exc
 
         video_bytes = self._await_gradio_video(gradio_job, on_status=on_status)
         actual_gpu_seconds = max(1, int(round(time.monotonic() - infer_start)))
@@ -677,7 +726,7 @@ class HuggingFaceWanI2VProvider(_HuggingFaceZeroGPUBase):
         try:
             gradio_job = client.submit(**submit_kwargs)
         except Exception as exc:
-            raise _classify_gradio_error(exc, self._space_id, self._hf_token) from exc
+            raise self._classify_error(exc) from exc
 
         video_bytes = self._await_gradio_video(gradio_job, on_status=on_status)
         actual_gpu_seconds = max(1, int(round(time.monotonic() - infer_start)))
@@ -848,7 +897,7 @@ class HuggingFaceLTXVideoProvider(_HuggingFaceZeroGPUBase):
         try:
             gradio_job = client.submit(**submit_kwargs)
         except Exception as exc:
-            raise _classify_gradio_error(exc, self._space_id, self._hf_token) from exc
+            raise self._classify_error(exc) from exc
 
         video_bytes = self._await_gradio_video(gradio_job, on_status=on_status)
         actual_gpu_seconds = max(1, int(round(time.monotonic() - infer_start)))
@@ -901,12 +950,30 @@ def _extract_video_path(raw_result: Any) -> str:
     return candidate
 
 
-def _classify_gradio_error(exc: Exception, space_id: str, hf_token: str) -> Exception:
-    raw = str(exc or "Unknown Space error")
-    if hf_token:
-        raw = raw.replace(hf_token, "[REDACTED]")
+def _classify_gradio_error(
+    exc: Exception,
+    space_id: str,
+    hf_token: str,
+    *,
+    is_personal_token: bool = False,
+) -> Exception:
+    raw = redact_hf_tokens(str(exc or "Unknown Space error"), extra_token=hf_token)
     lower = raw.lower()
+    if any(phrase in lower for phrase in AUTH_ERROR_PHRASES):
+        if is_personal_token:
+            return ProviderExecutionError(
+                "Your personal Hugging Face token is invalid or lacks Read access. "
+                "Update or delete it in Settings. Reserved credits were refunded."
+            )
+        return ProviderExecutionError(
+            "Hugging Face authentication failed. Verify HF_TOKEN has Read access."
+        )
     if any(phrase in lower for phrase in QUOTA_PHRASES):
+        if is_personal_token:
+            return ProviderQuotaError(
+                "Your personal Hugging Face ZeroGPU quota is exhausted for today. "
+                "Try again later or remove your token in Settings. Reserved credits were refunded."
+            )
         return ProviderQuotaError("Today's free GPU quota is finished. Please try again later.")
     safe_msg = raw.strip().splitlines()[0][:220] if raw.strip() else "Space execution failed"
     return ProviderExecutionError(f"Video Space '{space_id}' error: {safe_msg}")

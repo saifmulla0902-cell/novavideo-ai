@@ -9,6 +9,7 @@ import {
   Film,
   FolderKanban,
   Globe,
+  KeyRound,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
@@ -642,6 +643,9 @@ export function VideoStudioPage() {
             ? 15
             : 10;
   const providerReady = activeEngineCaps?.is_configured ?? false;
+  const usingPersonalToken = Boolean(
+    activeQuote?.using_personal_hf_token ?? activeCaps?.using_personal_hf_token,
+  );
   const disableSubmit =
     submitting ||
     isJobInFlight ||
@@ -657,11 +661,22 @@ export function VideoStudioPage() {
         title="Video Studio"
         description="Generate AI MP4 videos from prompts or starting images on Hugging Face ZeroGPU with fail-closed safety and private cloud saving."
         actions={
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900/90 px-3 py-1 text-xs text-zinc-200">
-            <Coins className="h-3.5 w-3.5 text-indigo-400" />
-            <span className="font-mono">{videoWallet ? videoWallet.balance : "—"}</span>
-            <span className="text-zinc-400">video credits</span>
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {usingPersonalToken && (
+              <Link
+                to="/app/settings"
+                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-300 transition hover:bg-emerald-500/20"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>Personal HF Token</span>
+              </Link>
+            )}
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900/90 px-3 py-1 text-xs text-zinc-200">
+              <Coins className="h-3.5 w-3.5 text-indigo-400" />
+              <span className="font-mono">{videoWallet ? videoWallet.balance : "—"}</span>
+              <span className="text-zinc-400">video credits</span>
+            </span>
+          </div>
         }
       />
 
@@ -1349,20 +1364,33 @@ export function VideoStudioPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="text-xs font-medium text-zinc-200">Credit Cost Preview</p>
-                    <p className="text-[11px] text-zinc-500">
-                      Daily videos:{" "}
-                      {activeQuote
-                        ? `${activeQuote.daily_used} / ${activeQuote.daily_limit}`
-                        : activeCaps
-                          ? `${activeCaps.daily_video_used} / ${activeCaps.daily_video_limit}`
-                          : "—"}
-                      {" · "}ZeroGPU:{" "}
-                      {activeQuote?.hf_gpu_seconds_limit != null
-                        ? `${activeQuote.hf_gpu_seconds_used ?? 0}s / ${activeQuote.hf_gpu_seconds_limit}s`
-                        : i2vCapabilities
-                          ? `${i2vCapabilities.hf_gpu_seconds_used}s / ${i2vCapabilities.hf_gpu_seconds_limit}s`
-                          : "—"}
-                    </p>
+                    {usingPersonalToken ? (
+                      <p className="text-[11px] text-emerald-300">
+                        Personal HF token active (app GPU budget bypassed) ·{" "}
+                        <Link to="/app/settings" className="underline hover:text-emerald-200">
+                          Manage in Settings
+                        </Link>
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-zinc-500">
+                        Daily videos:{" "}
+                        {activeQuote
+                          ? `${activeQuote.daily_used} / ${activeQuote.daily_limit}`
+                          : activeCaps
+                            ? `${activeCaps.daily_video_used} / ${activeCaps.daily_video_limit}`
+                            : "—"}
+                        {" · "}ZeroGPU:{" "}
+                        {activeQuote?.hf_gpu_seconds_limit != null
+                          ? `${activeQuote.hf_gpu_seconds_used ?? 0}s / ${activeQuote.hf_gpu_seconds_limit}s`
+                          : i2vCapabilities
+                            ? `${i2vCapabilities.hf_gpu_seconds_used}s / ${i2vCapabilities.hf_gpu_seconds_limit}s`
+                            : "—"}{" "}
+                        ·{" "}
+                        <Link to="/app/settings" className="text-indigo-400 hover:text-indigo-300">
+                          Use your own HF token →
+                        </Link>
+                      </p>
+                    )}
                   </div>
                   <div className="text-right">
                     <span className="font-mono text-sm font-semibold text-zinc-100">
@@ -1499,6 +1527,12 @@ export function VideoStudioPage() {
                         <span className="ml-2 inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
                           <Volume2 className="h-2.5 w-2.5" />
                           <span>With Audio</span>
+                        </span>
+                      )}
+                      {Boolean(activeJob.settings_json?.used_personal_hf_token) && (
+                        <span className="ml-2 inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                          <KeyRound className="h-2.5 w-2.5" />
+                          <span>Personal HF Token</span>
                         </span>
                       )}
                     </span>

@@ -57,3 +57,5 @@ services:
         value: Upsampler/ltx-video
       - key: HF_VIDEO_TIMEOUT_SECONDS
         value: "300"
+      - key: BYOK_ENCRYPTION_KEY
+        sync: false

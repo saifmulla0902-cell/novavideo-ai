@@ -86,3 +86,4 @@ class QuoteResponse(BaseModel):
     cf_neurons_limit: int = 9500
     hf_gpu_seconds_used: int = 0
     hf_gpu_seconds_limit: int = 300
+    using_personal_hf_token: bool = False

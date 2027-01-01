@@ -131,6 +131,7 @@ export interface QuoteResponse {
   cf_neurons_limit?: number;
   hf_gpu_seconds_used?: number;
   hf_gpu_seconds_limit?: number;
+  using_personal_hf_token?: boolean;
 }
 
 export const API_BASE_URL =
@@ -679,6 +680,7 @@ export interface VideoCapabilitiesResponse {
   storage_used_bytes: number;
   storage_cap_bytes: number;
   ltx?: VideoEngineCapabilitiesOut | null;
+  using_personal_hf_token?: boolean;
 }
 
 export interface VideoI2VCapabilitiesResponse {
@@ -708,6 +710,7 @@ export interface VideoI2VCapabilitiesResponse {
   storage_used_bytes: number;
   storage_cap_bytes: number;
   ltx?: VideoEngineCapabilitiesOut | null;
+  using_personal_hf_token?: boolean;
 }
 
 export async function fetchVideoCapabilities(
@@ -850,4 +853,58 @@ export async function cancelGenerationJob(
     throw new Error(await parseErrorMessage(res));
   }
   return (await res.json()) as GenerationStatusResponse;
+}
+
+export interface HFTokenStatusResponse {
+  has_hf_token: boolean;
+  encryption_configured: boolean;
+  updated_at: string | null;
+}
+
+export async function fetchHFTokenStatus(
+  accessToken: string,
+): Promise<HFTokenStatusResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/settings/hf-token`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as HFTokenStatusResponse;
+}
+
+export async function saveHFToken(
+  accessToken: string,
+  hfToken: string,
+): Promise<HFTokenStatusResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/settings/hf-token`, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ hf_token: hfToken }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as HFTokenStatusResponse;
+}
+
+export async function deleteHFToken(
+  accessToken: string,
+): Promise<HFTokenStatusResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/settings/hf-token`, {
+    method: "DELETE",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  return (await res.json()) as HFTokenStatusResponse;
 }

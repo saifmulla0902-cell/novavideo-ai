@@ -10,7 +10,8 @@ WHERE schemaname = 'public'
   AND tablename IN (
     'profiles', 'user_roles', 'credit_wallets', 'credit_ledger',
     'projects', 'generation_jobs', 'media_assets', 'project_clips',
-    'provider_configs', 'pricing_settings', 'system_settings'
+    'provider_configs', 'pricing_settings', 'system_settings',
+    'user_provider_tokens'
   )
 ORDER BY tablename;
 

@@ -177,6 +177,7 @@ class GenerationJob(Base):
     settings_json: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False, default=dict)
     credit_cost: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     refunded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    uses_personal_hf_token: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     idempotency_key: Mapped[str | None] = mapped_column(Text, unique=True, nullable=True)
     provider_job_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -360,6 +361,28 @@ class SystemSetting(Base):
     setting_key: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     value_json: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False, default=dict)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class UserProviderToken(Base):
+    __tablename__ = "user_provider_tokens"
+    __table_args__ = (
+        UniqueConstraint("user_id", "provider", name="uq_user_provider_tokens_user_provider"),
+        CheckConstraint("provider IN ('huggingface')", name="ck_user_provider_tokens_provider"),
+        Index("ix_user_provider_tokens_user_provider", "user_id", "provider"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(Text, nullable=False, default="huggingface")
+    encrypted_token: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )

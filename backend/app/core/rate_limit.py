@@ -83,3 +83,13 @@ def enforce_auth_sync_rate_limit(
     _get_app_limiter(request).check(
         str(current_user.user_id), "auth_sync", limit=30, window_seconds=60
     )
+
+
+def enforce_settings_rate_limit(
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> None:
+    """Allow up to 20 user settings mutations per 60 seconds per user."""
+    _get_app_limiter(request).check(
+        str(current_user.user_id), "settings", limit=20, window_seconds=60
+    )

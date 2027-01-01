@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     HF_I2V_SPACE: str = "zerogpu-aoti/wan2-2-fp8da-aoti-faster"
     HF_LTX_VIDEO_SPACE: str = "Upsampler/ltx-video"
     HF_VIDEO_TIMEOUT_SECONDS: int = 300
+    BYOK_ENCRYPTION_KEY: str | None = None
 
     @property
     def cors_origins(self) -> list[str]:
@@ -114,6 +115,10 @@ class Settings(BaseSettings):
             or (self.HF_LTX_VIDEO_SPACE and self.HF_LTX_VIDEO_SPACE.strip())
         )
         return bool(self.HF_TOKEN and self.HF_TOKEN.strip() and has_space)
+
+    @property
+    def has_byok_encryption(self) -> bool:
+        return bool(self.BYOK_ENCRYPTION_KEY and len(self.BYOK_ENCRYPTION_KEY.strip()) >= 16)
 
 
 @lru_cache
